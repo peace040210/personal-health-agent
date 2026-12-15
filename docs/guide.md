@@ -98,7 +98,7 @@ python3 -m health_agent --deepseek-env "$MODEL_ENV" --skills --ds-sandbox \
 
 ## DE Skill 离线自进化
 
-用 12 个合成检索场景的 60 条提问做回放，同一场景的 5 条表达留在同一切分。开发集、验证集和留出集分别是 30、15、15 条。模型根据开发集的失败轨迹和既有经验提出候选，程序生成独立版本，使用相同返回资料复测。通过开发集增益、验证集逐例回归和来源校验后，最后在留出集复核。通过才暂存版本并把经验写入 `experience/`，后续运行会读取这些经验。命令用已有模型提出候选，评测使用固定的检索服务回放。
+用 12 个合成检索场景的 60 条提问做回放，同一场景的 5 条表达留在同一切分。开发集、验证集和留出集分别是 30、15、15 条。模型根据开发集的失败轨迹和既有经验提出候选，程序生成独立版本，使用相同返回资料复测。最终候选还需通过黄金回归与留出集检查。通过全部门禁才暂存版本并把经验写入 `experience/`，后续运行会读取这些经验。命令用已有模型提出候选，评测使用固定的检索服务回放。
 
 当前可变更的是 DE 联合证据检索的两轮查询策略和对应 Skill 说明。两轮预算、结果匹配、逐字引文校验、工具权限和评测数据由程序控制。评分覆盖证据匹配、引用和因果边界。回放结果用于验证策略行为，真实检索的成效需另行测量。流程借鉴了 Harness² 的轨迹反馈和经验复用。 [Harness²](https://arxiv.org/html/2610.14224v1#S2)
 
@@ -106,11 +106,20 @@ python3 -m health_agent --deepseek-env "$MODEL_ENV" --skills --ds-sandbox \
 python3 -m health_agent eval-de --split dev
 python3 -m health_agent --deepseek-env "$MODEL_ENV" evolve-de --output .skill-evolution
 python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" eval-de --split test
+python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" eval-de --split golden
 python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" \
   --trace skill-run DE "查步数和当晚的深睡时长" --joint
 ```
 
-将 `DE_VERSION` 设为报告中的 `released_version`。在协作命令中使用相同的版本参数即可启用，切回 `DE=v1` 可回滚。每次进化会保留报告、候选和逐例回放。需要做经验消融时，固定相同父版本、模型和候选预算，并用 `--no-experience` 运行对照。
+复用同一个 `--output` 可跨次继承。首次使用该目录时从 `v1` 开始。通过复核的版本写入 `HEAD.json`，下次 `evolve-de` 从这里选父版本。报告记录 `parent_version`、`head_before` 和下一次发布的序号 `generation_index`。没有候选通过时继续沿用当前父版本。可用 `evolve-de --parent VERSION` 指定历史版本进行比较，显式选择旧父版本时，试验产物仍会保存，默认版本指针留在当前发布版。独立的进化链可使用单独的输出目录。
+
+黄金回归集来自 `health_agent/evals/golden_cases.json`，目前执行 12 条从原评测集抽出的已确认用例。还有 10 个待确认的草稿槽位。`evolve-de` 首次运行时以当前发布版建立 `golden_baseline.json`，首次发布前以所选父版本建立。候选须保住冻结基准和当前父版本各自通过的黄金题，并通过来源与行为校验。黄金门禁失败时报告为 `golden_rejected`，逐题对照写入本轮的 `golden.json`。黄金集用于回归守护。原 `test` 切分单独报告留出集分数。黄金题内容变更后使用独立输出目录建立新基准。
+
+将 `DE_VERSION` 设为报告中的 `released_version`。在协作命令中使用相同的版本参数即可启用，切回 `DE=v1` 可回滚。每次进化会保留报告、候选和逐例回放。
+
+经验库记录候选通过发布门禁后，开发集上从失败转为通过的用例。经验包含失败场景、查询步骤、策略改动和逐例证据。程序按当前开发集失败的签名检索，最多注入 4 条，并在报告的 `matched_experience_ids` 记录实际命中。验证集、黄金集和留出集结果留在评测报告。旧版经验文件保留用于审计，新版索引使用含开发集指纹和前后轨迹的记录。
+
+做经验消融时，把同一父版本、黄金基线和经验快照分别放进两个独立输出目录，固定模型、轮数和候选预算。实验组正常运行，对照组加 `--no-experience`，对照组跳过经验读写。比较提案、首个通过门禁的候选和回放结果。
 
 ## 导入数据并对话
 
@@ -168,17 +177,34 @@ python3 -m health_agent --evidence-kb evidence.sqlite3 kb-import examples/eviden
 python3 -m health_agent --evidence-kb evidence.sqlite3 --trace chat '什么是深睡？'
 ```
 
-JSONL 每行提供 `title`、`url` 和 `text`，`id` 可选，默认为来源 URL。相同来源可用同一个 ID 更新，内容相同的重复导入会跳过。样例是基于公开出处整理的说明卡片。实际导入按段落或句子边界分片，使用带重叠的片段建立 FTS5 BM25 索引。中文采用字符二元组，英文采用单词。
+JSONL 每行对应一份来源，提供 `title`、`url` 和可选的 `id`。短证据卡片用 `text`，指南用 `sections`，每节记录 `id`、`heading` 和 `text`。结构切分优先保留章节边界，过长的章节再在本节内按句子切分。来源 ID 和章节 ID 组成片段标识，便于核对引用。相同内容的重复导入会跳过。
 
-如果本机 Ollama 有 embedding 模型，导入时可附加 `--embed-model`，检索会融合 BM25 和向量余弦相似度的排序。向量服务不可用时使用 BM25。示例用独立数据库，已有索引更新时沿用该库的模型。向量请求使用本机 Ollama，支持通过 `OLLAMA_HOST` 选择回环地址。 [Ollama Embeddings API](https://docs.ollama.com/api/embed)
+默认网页演示自动加载 `examples/evidence_kb.jsonl`，包含 33 张独立卡片及两份中文官方资料的 14 个章节，共 47 个可检索片段。SQLite 保存来源和片段，FTS5 用中文字符二元组和英文词做 BM25。DE 找到适用的片段后，才用它们组织摘录和引用。 [全国爱卫办睡眠资料](https://wjw.shanxi.gov.cn/tzgg/sjzcwj/202503/t20250319_9791500.shtml) · [中国人群身体活动指南](https://html.rhhz.net/zhlxbx/20220102.htm)
+
+- 从 NSRR 的 MESA Sleep 数据字典整理了 12 个指标释义，包括总睡眠时间、卧床时间、睡眠效率、入睡潜伏期和入睡后清醒时间。卡片记录变量 ID、单位和适用测量方式，以 MESA 多导睡眠图定义为准。 [MESA 数据字典固定版本](https://github.com/nsrr/mesa-data-dictionary/tree/1c89c19deb79ddfb5b1e0a9d59d793892ee31989) · [NSRR 对照目录](https://sleepdata.org/datasets/mesa/variables?folder=Harmonized%2FPolysomnography%2FSleep+Architecture)
+- 从 Open mHealth 整理了 3 张步数与时间窗口、时间区间和睡眠片段的字段说明。对应的历史 schema 已标注停用，卡片也记录了 IEEE 1752.1 后继链接。 [Open mHealth 固定版本](https://github.com/openmhealth/schemas/tree/df386000a93a35c1d7f33a023f759e41202a7d3d) · [Apache 2.0 许可](https://github.com/openmhealth/schemas/blob/df386000a93a35c1d7f33a023f759e41202a7d3d/LICENSE)
+- 新增 14 张基于官方页面写成的知识卡片，覆盖睡眠日记、昼夜节律、睡眠习惯、成人与老年人活动和久坐。每张卡片都链接到具体页面。 [MedlinePlus 术语表](https://medlineplus.gov/healthdefinitions/fitnessdefinitions.html) · [NIH NHLBI 睡眠资料](https://www.nhlbi.nih.gov/health/sleep/sleep-wake-cycle) · [CDC 成人活动参考](https://www.cdc.gov/physical-activity-basics/guidelines/adults.html) · [WHO 身体活动资料](https://www.who.int/news-room/fact-sheets/detail/physical-activity)
+
+建库时指定 `--embed-model`，可以用本机 Ollama 对标题、章节名和正文向量化。检索以 RRF 融合 BM25 和向量召回。Web 可用 `--evidence-kb` 载入建好的索引，向量服务不可用时回退至 BM25。更换 embedding 模型时建立新的 SQLite 索引。 [Ollama Embeddings API](https://docs.ollama.com/api/embed)
 
 ```sh
-ollama pull all-minilm
-python3 -m health_agent --evidence-kb evidence-hybrid.sqlite3 \
-  kb-import examples/evidence_kb.jsonl --embed-model all-minilm
+ollama pull bge-m3
+python -m health_agent --evidence-kb evidence-hybrid.sqlite3 \
+  kb-import examples/evidence_kb.jsonl --embed-model bge-m3
+python -m health_agent.web --qibu-home --evidence-kb evidence-hybrid.sqlite3
 ```
 
-本地命中可用于概念解释。查询无命中、明确需要近期文献或涉及个人联合分析时，DE 继续调用在线来源。本地资料按背景展示，回复的链接取自入库元数据，模型摘录必须能在命中的片段中逐字核对。使用远程模型时，匹配的知识库片段可作为证据发给模型。trace 的 `evidence_runs` 包含 `local_kb` 检索以及 `bm25`、`hybrid` 或 `bm25_fallback` 模式。
+若要精排，安装项目的 `rag` 可选依赖，并下载 `BAAI/bge-reranker-v2-m3` 权重到本机。给 Web 传入 `--reranker` 和模型目录，DE 会用它重排 RRF 的前 12 个候选。模型不可用时沿用 RRF。BGE 分数阈值通过另设的 12 道开发题初步选定。普通栖步聊天返回答案和来源，`--rag-trace-file` 可把两路排名、融合、精排和最终采纳片段写进本机 JSONL。把文件放在静态网页目录之外。 [精排模型权重](https://huggingface.co/BAAI/bge-reranker-v2-m3)
+
+```sh
+python -m pip install ".[web,rag]"
+python -m health_agent.web --qibu-home --evidence-kb evidence-hybrid.sqlite3 \
+  --reranker "$RERANKER_DIR" --rag-trace-file rag-developer.jsonl
+python -m health_agent.rag_eval --embedding bge-m3 --embedding qwen3-embedding:0.6b \
+  --reranker "$RERANKER_DIR" --output artifacts/rag/evaluation.json
+```
+
+可以直接问「睡眠效率怎么算」「WASO 是什么意思」或「卧室温度如何影响睡眠」。个人记录仍按日记录计算。打开 `--online-evidence` 后，资料不足、明确需要近期文献或涉及个人联合分析的请求可补查在线来源。离线评测使用合成中文问题和人工标注的目标片段，记录召回、排序、引用命中、无证据题误答和本地检索延迟。
 
 ## 多轮教练与全局反思
 

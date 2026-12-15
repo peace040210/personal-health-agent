@@ -32,6 +32,12 @@ class EvidenceDocument:
     year: str = ""
     publication_type: str = ""
     observation: PopulationObservation | None = None
+    passage_id: str = ""
+    section: str = ""
+
+    @property
+    def search_text(self) -> str:
+        return "\n".join(part for part in (self.title, self.section, self.text) if part)
 
 
 class SourceUnavailable(Exception):

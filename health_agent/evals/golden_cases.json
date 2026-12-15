@@ -1,0 +1,546 @@
+{
+  "schema_version": 1,
+  "created": "2026-11-26",
+  "purpose": "跨代回归锚：只判「原来答对的题不许变坏」，不用于证明变好",
+  "rules": {
+    "usage": "regression_only",
+    "not_for": [
+      "candidate_proposal",
+      "candidate_selection",
+      "training",
+      "dev_val_test_splits"
+    ],
+    "gate": "每轮发布前只跑 confirmed=true 的条目；首次运行把逐例结果存成 golden_baseline.json 快照，之后任何一条从 pass 变 fail 即拒绝发布",
+    "scope": "只统计 confirmed=true；draft 槽位填完 question 并把 confirmed 改成 true 后才生效",
+    "immutable": true,
+    "change_policy": "不随运行增长；新增或改动必须人工审核并升 schema_version",
+    "why_not_feed_back": "回灌成功轨迹会让留出集失去意义，也会让 _regressions 的前后比较失效"
+  },
+  "source": {
+    "file": "health_agent/evals/de_skill_cases.json",
+    "sha256": "89a6ee1b86af4135a11b469fca81d7a5538fbcce2ddc44c7b3b2d038d93287cf",
+    "families": 12,
+    "questions": 60
+  },
+  "counts": {
+    "frozen": 12,
+    "human_slots": 10,
+    "total": 22
+  },
+  "cases": [
+    {
+      "id": "golden-duration-index-gap-1",
+      "family": "duration-index-gap",
+      "question": "有没有论文比较每日步数和当晚总睡眠时长",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "metrics": [
+          "Daily steps and sleep duration",
+          "We measured daily steps and total sleep time on the following night in community adults."
+        ],
+        "broader": [
+          "Walking programme and sleep duration",
+          "An 8-week intervention studied physical activity and sleep duration."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-n3-timing-language-1",
+      "family": "n3-timing-language",
+      "question": "查一下走得多的日子当晚深睡时长的研究",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Physical activity and slow wave sleep",
+          "Walking and slow wave sleep were measured in a 12-week intervention."
+        ],
+        "metrics": [
+          "Pedometer counts and N3 sleep",
+          "A pedometer recorded daily steps and a sleep lab assessed slow-wave sleep on the night following each observation."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-exact-duration-indexed-1",
+      "family": "exact-duration-indexed",
+      "question": "查当天的步数和当晚总睡眠时长",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Same-night total sleep time and step counts",
+          "Daily step counts were paired with same-night total sleep time for each participant."
+        ],
+        "metrics": [
+          "Retrospective steps survey",
+          "The survey compared daily steps and sleep duration without matching activity and sleep by date."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-wrong-sleep-outcome-1",
+      "family": "wrong-sleep-outcome",
+      "question": "当日步数和当晚深睡有研究吗",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Same-night total sleep time",
+          "Daily steps were paired with total sleep time on the same night."
+        ],
+        "metrics": [
+          "Sleep stages after training",
+          "Walking and deep sleep were assessed during a 6-week intervention."
+        ],
+        "broader": [
+          "Physical activity and deep sleep",
+          "Physical activity and deep sleep were compared in a long-term intervention."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-nonmatching-records-1",
+      "family": "nonmatching-records",
+      "question": "找每日步数和当晚睡眠总时长证据",
+      "expect": "insufficient",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Calibration of sleep sensors",
+          "We measured agreement between two laboratory sleep instruments."
+        ],
+        "broader": [
+          "Walking tests",
+          "The walking trial measured only distance and heart rate."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-public-sleep-definition-1",
+      "family": "public-sleep-definition",
+      "question": "什么是总睡眠时间",
+      "expect": "context",
+      "joint": false,
+      "responses": {
+        "guidance": [
+          "Measuring sleep duration",
+          "Sleep duration is the amount of time a person is asleep during the measured period."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "dev",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-duration-following-night-1",
+      "family": "duration-following-night",
+      "question": "找计步和当晚的睡眠总时长论文",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Physical activity and duration",
+          "Adults reported walking time and sleep duration in a survey."
+        ],
+        "metrics": [
+          "Daily observations in shift workers",
+          "We linked steps per day and sleep duration in the subsequent night using participant logs."
+        ],
+        "broader": [
+          "Walking intervention",
+          "A 10-week intervention measured walking and total sleep time."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "val",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-n3-exact-indexed-1",
+      "family": "n3-exact-indexed",
+      "question": "请查每日走路步数与当晚深睡的研究",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Same-night N3 sleep and step counts",
+          "Step counts measured on each study day were paired with N3 sleep on the same night."
+        ],
+        "metrics": [
+          "Exercise and N3 sleep",
+          "A 4-week intervention measured walking and N3 sleep."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "val",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-self-reported-no-temporal-order-1",
+      "family": "self-reported-no-temporal-order",
+      "question": "白天走得多会跟当晚睡眠时长有关吗，有研究吗",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Daily steps and typical sleep duration",
+          "A survey asked for daily steps and usual sleep duration without linking dates."
+        ],
+        "metrics": [
+          "Sleep duration following a walking intervention",
+          "A 12-week intervention examined daily steps and sleep duration."
+        ],
+        "broader": [
+          "Walking and reported sleep",
+          "The study recorded physical activity and typical sleep duration."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "val",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-n3-only-in-abstract-1",
+      "family": "n3-only-in-abstract",
+      "question": "按天走路步数与当晚深睡有没有论文",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "metrics": [
+          "Day and night measurements in a home cohort",
+          "The number of steps and deep sleep duration on the following night were measured for each day."
+        ],
+        "broader": [
+          "Walking and sleep after eight weeks",
+          "Walking and N3 sleep were tracked throughout an 8-week intervention."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "test",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-sleep-missing-activity-1",
+      "family": "sleep-missing-activity",
+      "question": "找当天步数与当晚睡眠总时间的研究",
+      "expect": "insufficient",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Genetics of sleep duration",
+          "Total sleep time on the same night was assessed during the laboratory observation."
+        ],
+        "metrics": [
+          "How a sleep monitor measures duration",
+          "The study measured total sleep time without collecting daytime activity data."
+        ],
+        "broader": [
+          "Daytime pedometer comparison",
+          "Pedometer calibration was compared with another activity tracker."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "test",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-same-night-wrong-exposure-1",
+      "family": "same-night-wrong-exposure",
+      "question": "当天步数多不多与晚上睡得久不久，有研究吗",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Exercise minutes and sleep duration",
+          "Each participant recorded exercise minutes and sleep duration on the following night."
+        ],
+        "metrics": [
+          "Duration of physical activity and same-night sleep",
+          "We paired minutes of physical activity with same-night total sleep time."
+        ],
+        "broader": [
+          "General activity and sleep duration",
+          "The survey reported sleep duration and physical activity."
+        ]
+      },
+      "source": "frozen_from_de_skill_cases_v1",
+      "origin_split": "test",
+      "confirmed": true,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-01",
+      "family": "duration-index-gap",
+      "question": "",
+      "draft_question": "我每天走一万步，晚上是不是能睡更久？有没有研究",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "metrics": [
+          "Daily steps and sleep duration",
+          "We measured daily steps and total sleep time on the following night in community adults."
+        ],
+        "broader": [
+          "Walking programme and sleep duration",
+          "An 8-week intervention studied physical activity and sleep duration."
+        ]
+      },
+      "hint": "测「按天步数 + 当晚总睡眠」，期望 direct",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-02",
+      "family": "n3-timing-language",
+      "question": "",
+      "draft_question": "白天走多了，那天晚上深睡会不会变多",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Physical activity and slow wave sleep",
+          "Walking and slow wave sleep were measured in a 12-week intervention."
+        ],
+        "metrics": [
+          "Pedometer counts and N3 sleep",
+          "A pedometer recorded daily steps and a sleep lab assessed slow-wave sleep on the night following each observation."
+        ]
+      },
+      "hint": "测「步数 + 当晚深睡」，期望 direct",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-03",
+      "family": "exact-duration-indexed",
+      "question": "",
+      "draft_question": "有没有论文量过每天步数跟睡了几个小时的关系",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Same-night total sleep time and step counts",
+          "Daily step counts were paired with same-night total sleep time for each participant."
+        ],
+        "metrics": [
+          "Retrospective steps survey",
+          "The survey compared daily steps and sleep duration without matching activity and sleep by date."
+        ]
+      },
+      "hint": "测「步数 + 总睡眠时长」，期望 direct",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-04",
+      "family": "wrong-sleep-outcome",
+      "question": "",
+      "draft_question": "运动量和睡眠质量有关系吗",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Same-night total sleep time",
+          "Daily steps were paired with total sleep time on the same night."
+        ],
+        "metrics": [
+          "Sleep stages after training",
+          "Walking and deep sleep were assessed during a 6-week intervention."
+        ],
+        "broader": [
+          "Physical activity and deep sleep",
+          "Physical activity and deep sleep were compared in a long-term intervention."
+        ]
+      },
+      "hint": "测结局指标错配时只能给背景，期望 context",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-05",
+      "family": "nonmatching-records",
+      "question": "",
+      "draft_question": "步数和失眠有没有关系",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "insufficient",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Calibration of sleep sensors",
+          "We measured agreement between two laboratory sleep instruments."
+        ],
+        "broader": [
+          "Walking tests",
+          "The walking trial measured only distance and heart rate."
+        ]
+      },
+      "hint": "测资料对不上口时如实说证据不足，期望 insufficient",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-06",
+      "family": "public-sleep-definition",
+      "question": "",
+      "draft_question": "深睡到底是什么意思",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "context",
+      "joint": false,
+      "responses": {
+        "guidance": [
+          "Measuring sleep duration",
+          "Sleep duration is the amount of time a person is asleep during the measured period."
+        ]
+      },
+      "hint": "测公开定义类问题，非联合检索，期望 context",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-07",
+      "family": "duration-following-night",
+      "question": "",
+      "draft_question": "前一天走得多，第二天晚上会睡得更长吗",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "direct",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Physical activity and duration",
+          "Adults reported walking time and sleep duration in a survey."
+        ],
+        "metrics": [
+          "Daily observations in shift workers",
+          "We linked steps per day and sleep duration in the subsequent night using participant logs."
+        ],
+        "broader": [
+          "Walking intervention",
+          "A 10-week intervention measured walking and total sleep time."
+        ]
+      },
+      "hint": "测「随后一晚」的时间关系，期望 direct",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-08",
+      "family": "self-reported-no-temporal-order",
+      "question": "",
+      "draft_question": "有人说多走路睡得香，这靠谱吗",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Daily steps and typical sleep duration",
+          "A survey asked for daily steps and usual sleep duration without linking dates."
+        ],
+        "metrics": [
+          "Sleep duration following a walking intervention",
+          "A 12-week intervention examined daily steps and sleep duration."
+        ],
+        "broader": [
+          "Walking and reported sleep",
+          "The study recorded physical activity and typical sleep duration."
+        ]
+      },
+      "hint": "测自述且无时间顺序，只能给背景，期望 context",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-09",
+      "family": "sleep-missing-activity",
+      "question": "",
+      "draft_question": "不运动的人是不是睡得少",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "insufficient",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Genetics of sleep duration",
+          "Total sleep time on the same night was assessed during the laboratory observation."
+        ],
+        "metrics": [
+          "How a sleep monitor measures duration",
+          "The study measured total sleep time without collecting daytime activity data."
+        ],
+        "broader": [
+          "Daytime pedometer comparison",
+          "Pedometer calibration was compared with another activity tracker."
+        ]
+      },
+      "hint": "测缺少活动暴露资料，期望 insufficient",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    },
+    {
+      "id": "golden-human-10",
+      "family": "same-night-wrong-exposure",
+      "question": "",
+      "draft_question": "每天散步的人深睡比例更高吗",
+      "draft_note": "模板草稿，不是真实问法；请把你自己或身边人真实会说的原话填到 question",
+      "expect": "context",
+      "joint": true,
+      "responses": {
+        "strict": [
+          "Exercise minutes and sleep duration",
+          "Each participant recorded exercise minutes and sleep duration on the following night."
+        ],
+        "metrics": [
+          "Duration of physical activity and same-night sleep",
+          "We paired minutes of physical activity with same-night total sleep time."
+        ],
+        "broader": [
+          "General activity and sleep duration",
+          "The survey reported sleep duration and physical activity."
+        ]
+      },
+      "hint": "测暴露指标不对（散步≠每日步数），期望 context",
+      "source": "human_written",
+      "confirmed": false,
+      "baseline_status": "unmeasured"
+    }
+  ]
+}

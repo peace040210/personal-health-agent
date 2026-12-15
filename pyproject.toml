@@ -12,6 +12,7 @@ description = "Local sleep and activity analytics tools"
 mcp = ["mcp>=2.3,<3"]
 web = ["fastapi>=0.115,<1", "pydantic>=2,<3", "uvicorn>=0.32,<1"]
 test = ["httpx>=0.27,<1"]
+rag = ["torch>=2.5", "transformers>=4.50,<5"]
 
 [tool.setuptools]
 packages = ["health_agent"]

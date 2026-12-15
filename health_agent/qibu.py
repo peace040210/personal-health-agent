@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .domain import Metric, Window
-from .evidence import EvidenceResearch, EvidenceScope
+from .evidence import EvidenceResearch, EvidenceScope, local_concept
 from .model import WorkflowModel
 from .orchestrator import Orchestrator
 from .router import _number, _windows
@@ -247,6 +247,10 @@ def _fallback(text: str, state: dict) -> Decision:
         return Decision(intent="close")
     if "睡" in text and re.search(r"婴儿|宝宝|我家娃|新生儿|儿童|青少年|成人|老人|月龄|岁|合适|应该睡|需要睡", text):
         return Decision(intent="knowledge", area="sleep_by_age")
+    concept = local_concept(text)
+    if concept and not re.search(r"昨晚|昨天|今天|(?:过去|最近)\s*\d+\s*[天周月]|我的.{0,10}(?:是多少|有多少)", text):
+        area = "activity" if concept[0] is Metric.STEPS else "sleep_quality"
+        return Decision(intent="knowledge", area=area)
     if re.search(r"已经|刚刚|刚才", text) and action:
         return Decision(intent="acknowledge")
     if (action and re.search(r"需要|想|打算|准备|只有|只能|帮我|安排|今天|中午|待会", text)
@@ -324,7 +328,7 @@ class QibuAgent:
 
     def understand(self, text: str, state: dict) -> tuple[Decision, str]:
         fallback = _fallback(text, state)
-        if fallback.intent == "close":
+        if fallback.intent == "close" or (fallback.intent == "knowledge" and local_concept(text)):
             return fallback, "rules"
         if self.model:
             result = self.model.structured(_PROMPT, {"message": text, **state}, Decision.model_json_schema(), max_tokens=260)
@@ -470,4 +474,7 @@ class QibuAgent:
         if not result.findings:
             return Reply("这轮没有查到可核实的资料", tuple(result.limitations), agents=("DE",)), {}
         return Reply("健康资料", tuple(item.quote for item in result.findings if item.quote),
-                     agents=("DE",), sources=tuple({"title": item.title, "url": item.url} for item in result.findings)), {}
+                     agents=("DE",), sources=tuple(
+                         {"title": f"{item.title} · {item.section}" if item.section else item.title, "url": item.url}
+                         for item in result.findings
+                     )), {}
