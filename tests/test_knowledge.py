@@ -61,6 +61,30 @@ class KnowledgeTest(unittest.TestCase):
         self.assertEqual(result.mode, "bm25_fallback")
         self.assertEqual(result.documents[0].url, URL)
 
+    def test_structured_sections_are_reranked_before_source_limits(self):
+        class Reranker:
+            def score(self, question, passages):
+                self.question = question
+                self.passages = passages
+                return [10 if "老年人" in passage else 0 for passage in passages]
+
+        self.source.write_text(json.dumps({
+            "id": "guide", "title": "身体活动指南", "url": URL,
+            "sections": [
+                {"id": "adult", "heading": "成年人", "text": "身体活动包括有氧练习和力量练习。"},
+                {"id": "older", "heading": "老年人", "text": "身体活动也可包括平衡练习。"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        reranker = Reranker()
+        knowledge = KnowledgeBase(self.path, reranker=reranker)
+        self.assertEqual(knowledge.import_jsonl(self.source), (1, 2))
+        result = knowledge.search("年纪大了适合哪些活动", lexical_query="身体活动", trace=True)
+        self.assertEqual(reranker.question, "年纪大了适合哪些活动")
+        self.assertEqual(len(reranker.passages), 2)
+        self.assertEqual([doc.passage_id for doc in result.documents], ["guide#older", "guide#adult"])
+        self.assertEqual(result.documents[0].section, "老年人")
+        self.assertEqual(result.trace.rerank_status, "applied")
+
     def test_de_injects_local_passage_and_checks_model_excerpt(self):
         sentence = "深睡时长只统计慢波睡眠这一阶段。"
 
@@ -105,3 +129,25 @@ class KnowledgeTest(unittest.TestCase):
         self.assertEqual([item.tool for item in run.investigations], ["local_kb", "pubmed"])
         self.assertEqual({(item.source, item.fit) for item in run.findings},
                          {(LOCAL_KNOWLEDGE, "context"), ("PubMed", "direct")})
+
+    def test_bundled_concept_cards_are_retrievable_from_chat(self):
+        source = Path(__file__).resolve().parents[1] / "examples" / "evidence_kb.jsonl"
+        links = {row["id"]: row["url"] for row in map(json.loads, source.read_text(encoding="utf-8").splitlines())}
+        knowledge = KnowledgeBase(self.path)
+        knowledge.import_jsonl(source)
+        evidence = EvidenceResearch(object(), knowledge=knowledge)
+        with closing(Store(":memory:")) as store:
+            agent = Orchestrator(store, evidence=evidence)
+            for question, source_id in (
+                ("睡眠效率怎么算？", "mesa-nsrr_ttleffsp_f1"),
+                ("WASO是什么意思？", "mesa-nsrr_waso_f1"),
+                ("什么是久坐行为？", "who-activity-sedentary"),
+                ("睡眠日记记录什么？", "cdc-sleep-diary"),
+            ):
+                with self.subTest(question=question):
+                    turn = agent.run(question, "rag", date(2026, 11, 23))
+                    run, = turn.evidence_runs
+                    self.assertEqual([item.tool for item in run.investigations], ["local_kb"])
+                    self.assertEqual(run.findings[0].url, links[source_id])
+            turn = agent.run("昨晚我的睡眠效率是多少？", "rag", date(2026, 11, 23))
+            self.assertFalse(turn.evidence_runs)

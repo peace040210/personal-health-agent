@@ -74,7 +74,7 @@ class Orchestrator:
                  coach_model: WorkflowModel | None = None, skills: SkillRegistry | None = None):
         self.store = store
         self.router = Router(intent_model if intent_model is not None else model, evidence=evidence is not None,
-                             coaching=coach_loop)
+                             coaching=coach_loop, local_knowledge=evidence is not None and evidence.knowledge is not None)
         self.workflow = WorkflowPlanner(workflow_model if workflow_model is not None else model, evidence=evidence is not None)
         self.tools = HealthTools(store, ds_model=ds_model)
         self.tool_model = tool_model

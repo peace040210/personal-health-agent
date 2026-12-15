@@ -2,12 +2,21 @@ import csv
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
-from datetime import date, datetime
+from dataclasses import asdict, replace
+from datetime import date, datetime, timezone as _timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .domain import CoachMemory, Context, Metric, Window
+from .wearable import CSV_WEARABLE_COLUMNS, METRIC_UNITS, WearablePoint, valid_metric_value
+
+
+def _utc_now() -> str:
+    return datetime.now(_timezone.utc).isoformat(timespec="seconds")
+
+
+def _unique(values) -> list[str]:
+    return sorted({value for value in values if value})
 
 
 class Store:
@@ -19,6 +28,7 @@ class Store:
             self._has_sleep_details = "sleep_details" in tables
             self._has_bedtime = "bedtime_clock" in tables
             self._has_coaching = "coaching_memory" in tables
+            self._has_wearable = "wearable_metrics" in tables
             return
         self.db = sqlite3.connect(path)
         self.db.executescript("""
@@ -61,17 +71,49 @@ class Store:
                 updated_turn INTEGER NOT NULL,
                 PRIMARY KEY (session, metric)
             );
+            CREATE TABLE IF NOT EXISTS wearable_metrics (
+                day TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                value REAL NOT NULL,
+                unit TEXT NOT NULL,
+                source TEXT NOT NULL,
+                device TEXT,
+                timezone TEXT NOT NULL,
+                synced_at TEXT NOT NULL,
+                recorded_start TEXT,
+                recorded_end TEXT,
+                sample_count INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (day, metric)
+            );
+            CREATE INDEX IF NOT EXISTS wearable_metrics_metric_day
+                ON wearable_metrics(metric, day);
         """)
         self._has_sleep_details = True
         self._has_bedtime = True
         self._has_coaching = True
+        self._has_wearable = True
 
     def close(self) -> None:
         self.db.close()
 
-    def import_csv(self, path: Path) -> int:
-        with path.open(encoding="utf-8-sig", newline="") as source:
-            reader = csv.DictReader(source)
+    def import_csv(
+        self, path: Path, *, source: str | None = None, device: str | None = None,
+        timezone: str = "Asia/Shanghai", synced_at: str | None = None,
+    ) -> int:
+        """Import the legacy daily CSV and its optional wearable columns.
+
+        Blank cells never overwrite a previous value.  Each supplied value is
+        stored once per (day, metric); importing the same file again updates
+        that row instead of adding a second value.  The date in a PHA summary
+        row is its sleep day, while a generic CSV path keeps its old behaviour.
+        """
+
+        synced_at = synced_at or _utc_now()
+        source = (source or path.name).strip() or path.name
+        device = (device or "").strip() or None
+        timezone = timezone.strip() or "Asia/Shanghai"
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
             fields = set(reader.fieldnames or ())
             pha_format = not {"date", "sleep_hours", "steps"} <= fields
             if pha_format and not {"datetime", "sleep_minutes", "steps"} <= fields:
@@ -79,14 +121,17 @@ class Store:
             rows = []
             details = []
             bedtime_times = []
+            wearable = []
             seen = set()
             for row in reader:
                 try:
                     if pha_format:
-                        day = datetime.fromisoformat(row["datetime"].strip()).date().isoformat()
+                        raw_stamp = row["datetime"].strip()
+                        day = datetime.fromisoformat(raw_stamp).date().isoformat()
                         raw_sleep = row["sleep_minutes"].strip()
                     else:
-                        day = date.fromisoformat(row["date"].strip()).isoformat()
+                        raw_stamp = row["date"].strip()
+                        day = date.fromisoformat(raw_stamp).isoformat()
                         raw_sleep = row["sleep_hours"].strip()
                     raw_steps = row["steps"].strip()
                     sleep = float(raw_sleep) if raw_sleep else None
@@ -103,10 +148,23 @@ class Store:
                     bedtime = (row.get("bed_time") or "").strip()
                     recorded_bedtime = datetime.fromisoformat(bedtime) if bedtime else None
                     bedtime_day = recorded_bedtime.date().isoformat() if recorded_bedtime else None
+                    raw_wake = (row.get("wake_up_time") or "").strip()
+                    recorded_wake = datetime.fromisoformat(raw_wake) if raw_wake else None
                     raw_deep = (row.get("deep_sleep_minutes") or "").strip()
                     deep_sleep = float(raw_deep) / 60 if raw_deep else None
                     if deep_sleep is not None and not Metric.SLEEP.valid(deep_sleep):
                         raise ValueError("深睡时长超出有效范围")
+                    extra: dict[str, float] = {}
+                    for column, (metric, divisor, integer) in CSV_WEARABLE_COLUMNS.items():
+                        raw_value = (row.get(column) or "").strip()
+                        if not raw_value or metric in extra:
+                            continue
+                        value = float(raw_value) / divisor
+                        if not valid_metric_value(metric, value):
+                            raise ValueError(f"{metric} 超出有效范围")
+                        if integer and abs(value - round(value)) > 1e-9:
+                            raise ValueError(f"{metric} 必须是整数")
+                        extra[metric] = float(round(value)) if integer else value
                     if day in seen:
                         raise ValueError("日期重复")
                 except (ValueError, AttributeError, InvalidOperation) as error:
@@ -117,6 +175,36 @@ class Store:
                     details.append((day, bedtime_day, deep_sleep))
                 if recorded_bedtime is not None and ("T" in bedtime or " " in bedtime):
                     bedtime_times.append((day, bedtime_day, recorded_bedtime.hour * 60 + recorded_bedtime.minute))
+
+                sleep_start = (recorded_bedtime.isoformat(timespec="seconds")
+                               if recorded_bedtime is not None else raw_stamp)
+                sleep_end = recorded_wake.isoformat(timespec="seconds") if recorded_wake is not None else None
+                sleep_day = bedtime_day or day
+
+                def add_wearable(metric: str, value: float, *, sleep_related: bool = False) -> None:
+                    wearable.append(WearablePoint(
+                        day=sleep_day if sleep_related else day,
+                        metric=metric,
+                        value=float(value),
+                        unit=METRIC_UNITS[metric],
+                        source=source,
+                        device=device,
+                        timezone=timezone,
+                        synced_at=synced_at,
+                        recorded_start=sleep_start if sleep_related else raw_stamp,
+                        recorded_end=sleep_end if sleep_related else None,
+                    ))
+
+                if sleep is not None:
+                    add_wearable("sleep_hours", sleep, sleep_related=True)
+                if steps is not None:
+                    add_wearable("steps", steps)
+                if deep_sleep is not None:
+                    add_wearable("deep_sleep_hours", deep_sleep, sleep_related=True)
+                for metric, value in extra.items():
+                    add_wearable(metric, value, sleep_related=metric in {
+                        "rem_sleep_hours", "light_sleep_hours", "awake_minutes",
+                    })
 
         with self.db:
             self.db.executemany("""
@@ -135,7 +223,140 @@ class Store:
                 INSERT INTO bedtime_clock(day, night, minute) VALUES (?, ?, ?)
                 ON CONFLICT(day) DO UPDATE SET night = excluded.night, minute = excluded.minute
             """, bedtime_times)
+            self._write_wearable(wearable)
         return len(rows)
+
+    def _write_wearable(self, points: list[WearablePoint]) -> None:
+        self.db.executemany("""
+            INSERT INTO wearable_metrics(
+                day, metric, value, unit, source, device, timezone, synced_at,
+                recorded_start, recorded_end, sample_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(day, metric) DO UPDATE SET
+                value = excluded.value,
+                unit = excluded.unit,
+                source = excluded.source,
+                device = excluded.device,
+                timezone = excluded.timezone,
+                synced_at = excluded.synced_at,
+                recorded_start = excluded.recorded_start,
+                recorded_end = excluded.recorded_end,
+                sample_count = excluded.sample_count
+        """, [
+            (point.day, point.metric, point.value, point.unit, point.source, point.device,
+             point.timezone, point.synced_at, point.recorded_start, point.recorded_end,
+             point.sample_count)
+            for point in points
+        ])
+
+    def wearable_records(self, metric: str, window: Window) -> list[dict]:
+        if not getattr(self, "_has_wearable", False):
+            return []
+        with closing(self.db.execute("""
+            SELECT day, value, source, device, timezone, synced_at,
+                   recorded_start, recorded_end, sample_count
+            FROM wearable_metrics
+            WHERE metric = ? AND day BETWEEN ? AND ?
+            ORDER BY day
+        """, (metric, window.start.isoformat(), window.end.isoformat()))) as cursor:
+            columns = ("day", "value", "source", "device", "timezone", "synced_at",
+                       "recorded_start", "recorded_end", "sample_count")
+            return [dict(zip(columns, row)) for row in cursor]
+
+    def wearable_provenance(self, metric: str, window: Window) -> dict | None:
+        """Source metadata for a window, falling back to this metric's latest sync."""
+
+        if not getattr(self, "_has_wearable", False):
+            return None
+        records = self.wearable_records(metric, window)
+        in_window = bool(records)
+        if not records:
+            with closing(self.db.execute("""
+                SELECT day, value, source, device, timezone, synced_at,
+                       recorded_start, recorded_end, sample_count
+                FROM wearable_metrics
+                WHERE metric = ?
+                ORDER BY synced_at DESC, day DESC
+                LIMIT 1
+            """, (metric,))) as cursor:
+                row = cursor.fetchone()
+            if row is None:
+                return None
+            columns = ("day", "value", "source", "device", "timezone", "synced_at",
+                       "recorded_start", "recorded_end", "sample_count")
+            records = [dict(zip(columns, row))]
+        return {
+            "sources": _unique(record["source"] for record in records),
+            "devices": _unique(record["device"] for record in records),
+            "timezones": _unique(record["timezone"] for record in records),
+            "synced_at": max(record["synced_at"] for record in records),
+            "recorded_start": min(
+                (record["recorded_start"] for record in records if record["recorded_start"]),
+                default=None,
+            ),
+            "recorded_last": max(
+                (record["recorded_start"] for record in records if record["recorded_start"]),
+                default=None,
+            ),
+            "recorded_end": max(
+                (record["recorded_end"] for record in records if record["recorded_end"]),
+                default=None,
+            ),
+            "days_in_window": len(records) if in_window else 0,
+            "sample_count": sum(record["sample_count"] for record in records) if in_window else 0,
+            "in_window": in_window,
+        }
+
+    def import_apple_health(
+        self, path: str | Path, *, source_name: str | None = None,
+        synced_at: str | None = None,
+    ) -> dict:
+        """Import supported fields from an Apple Health export.xml or .zip."""
+
+        from .wearable import parse_apple_health
+
+        result = parse_apple_health(path, source_name=source_name)
+        synced_at = synced_at or _utc_now()
+        points = [replace(point, synced_at=synced_at) for point in result.points]
+        with self.db:
+            self._write_wearable(points)
+            self._write_legacy_wearable(points)
+        days = sorted({point.day for point in points})
+        return {
+            "days": len(days),
+            "metrics": {
+                metric: len({point.day for point in points if point.metric == metric})
+                for metric in sorted({point.metric for point in points})
+            },
+            "records": result.records,
+            "sources": list(result.sources),
+            "synced_at": synced_at,
+        }
+
+    def _write_legacy_wearable(self, points: list[WearablePoint]) -> None:
+        """Keep the original sleep/steps queries usable for an Apple import."""
+
+        for point in points:
+            if point.metric == "sleep_hours":
+                self.db.execute("""
+                    INSERT INTO daily(day, sleep_hours) VALUES (?, ?)
+                    ON CONFLICT(day) DO UPDATE SET sleep_hours = excluded.sleep_hours
+                """, (point.day, point.value))
+            elif point.metric == "steps":
+                self.db.execute("""
+                    INSERT INTO daily(day, steps) VALUES (?, ?)
+                    ON CONFLICT(day) DO UPDATE SET steps = excluded.steps
+                """, (point.day, int(round(point.value))))
+
+        sleep_days = {point.day for point in points if point.metric in {"sleep_hours", "deep_sleep_hours"}}
+        deep = {point.day: point.value for point in points if point.metric == "deep_sleep_hours"}
+        for day in sorted(sleep_days):
+            self.db.execute("""
+                INSERT INTO sleep_details(day, bedtime_day, deep_sleep_hours) VALUES (?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    bedtime_day = COALESCE(excluded.bedtime_day, sleep_details.bedtime_day),
+                    deep_sleep_hours = COALESCE(excluded.deep_sleep_hours, sleep_details.deep_sleep_hours)
+            """, (day, day, deep.get(day)))
 
     def analysis_rows(self, window: Window) -> list[dict]:
         start, end = window.start.isoformat(), window.end.isoformat()

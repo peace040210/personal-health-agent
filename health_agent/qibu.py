@@ -10,18 +10,20 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .domain import Metric, Window
-from .evidence import EvidenceResearch, EvidenceScope
+from .evidence import EvidenceResearch, EvidenceScope, local_concept
 from .model import WorkflowModel
 from .orchestrator import Orchestrator
 from .router import _number, _windows
 from .skills import SkillRegistry
 from .store import Store
+from .wearable import METRIC_LABELS, SLEEP_METRICS, WEARABLE_METRICS
 
 _LABELS = {"nap": "午休", "walk": "散步", "rest": "休息", "sleep": "睡前放松"}
-_METRICS = {"sleep_hours": "睡眠", "deep_sleep_hours": "深睡", "steps": "步数"}
+_METRICS = {**METRIC_LABELS, "sleep_hours": "睡眠", "steps": "步数", "sleep_stages": "睡眠分期"}
 _SLEEP_LINK = "https://www.cdc.gov/sleep/about/index.html"
 _PROMPT = """你是栖步的意图与参数提取器，只输出 JSON。
-records 查用户睡眠、深睡或步数，compare 查步数与睡眠的关系，knowledge 问公共健康知识。
+records 查用户睡眠、深睡、REM、浅睡、清醒、步数、静息心率、HRV、活动分钟或睡眠分期，
+compare 查步数与睡眠的关系，knowledge 问公共健康知识。
 action 是拟定未来行动，表达已做过的事属于 acknowledge。coach 是讨论习惯或限制、尚未给出具体行动。
 close 是结束话题，unknown 是不能理解或超范围。不能输出答案、数值计算、诊断或执行写入。
 参数根据用户原话提取。信息不足留空。日期由程序解析。用户提到今天、昨晚时，单晚查记录，不要改成多天。
@@ -34,7 +36,11 @@ close 是结束话题，unknown 是不能理解或超范围。不能输出答案
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: Literal["records", "compare", "knowledge", "action", "coach", "acknowledge", "close", "unknown"]
-    metric: Literal["sleep_hours", "deep_sleep_hours", "steps"] | None = None
+    metric: Literal[
+        "sleep_hours", "deep_sleep_hours", "steps", "rem_sleep_hours", "light_sleep_hours",
+        "awake_minutes", "resting_hr_bpm", "hrv_ms", "active_minutes", "wear_minutes",
+        "sleep_stages",
+    ] | None = None
     area: Literal["sleep_by_age", "sleep_stages", "sleep_quality", "activity", "other"] | None = None
     action: Literal["nap", "walk", "rest", "sleep"] | None = None
     minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
@@ -55,6 +61,7 @@ class Reply:
     sources: tuple[dict, ...] = ()
     draft: dict | None = None
     memory_draft: dict | None = None
+    data_source: dict | None = None
 
 
 class QibuTools:
@@ -190,11 +197,23 @@ class QibuTools:
         return self._action(action_id)
 
     def measurements(self, metric: str, window: Window) -> tuple[float, ...]:
+        records = self.store.wearable_records(metric, window)
+        if metric in WEARABLE_METRICS:
+            return tuple(record["value"] for record in records)
         if metric == "steps":
-            return tuple(value for _, value in self.store.read_series(Metric.STEPS, window))
-        start, end = window.start.isoformat(), window.end.isoformat()
-        return tuple(row[metric] for row in self.store.analysis_rows(window)
-                     if row["bedtime_day"] and start <= row["bedtime_day"] <= end and row[metric] is not None)
+            legacy = dict(self.store.read_series(Metric.STEPS, window))
+        else:
+            start, end = window.start.isoformat(), window.end.isoformat()
+            legacy = {
+                date.fromisoformat(row["bedtime_day"]): row[metric]
+                for row in self.store.analysis_rows(window)
+                if row["bedtime_day"] and start <= row["bedtime_day"] <= end and row[metric] is not None
+            }
+        legacy.update({date.fromisoformat(record["day"]): record["value"] for record in records})
+        return tuple(value for _, value in sorted(legacy.items()))
+
+    def provenance(self, metric: str, window: Window) -> dict | None:
+        return self.store.wearable_provenance(metric, window)
 
 
 _DURATION = r"([0-9]+|[零一二两三四五六七八九十]+)\s*分钟"
@@ -224,8 +243,25 @@ def lunch_budget_declaration(text: str) -> int | None:
 
 
 def _metric(text: str) -> str | None:
+    lowered = text.lower()
+    if re.search(r"心率变异性|(?:^|[^a-z])hrv(?:$|[^a-z])", lowered):
+        return "hrv_ms"
+    if re.search(r"静息心率|安静心率|resting heart rate", lowered):
+        return "resting_hr_bpm"
+    if re.search(r"活动分钟|活跃分钟|活动区间|活跃区间|active.?zone", lowered):
+        return "active_minutes"
+    if re.search(r"佩戴时长|佩戴时间|wear.?time", lowered):
+        return "wear_minutes"
+    if re.search(r"快速眼动|rem\s*(?:sleep|睡眠)|(?:^|[^a-z])rem(?:$|[^a-z])", lowered):
+        return "rem_sleep_hours"
     if re.search(r"深睡|深度睡眠", text):
         return "deep_sleep_hours"
+    if re.search(r"浅睡|浅睡眠", text):
+        return "light_sleep_hours"
+    if re.search(r"夜间清醒|睡眠(?:期间|中).{0,3}清醒|醒来(?:次数|时长|多久)|清醒(?:时长|时间)|awake", lowered):
+        return "awake_minutes"
+    if re.search(r"睡眠分期|睡眠阶段", text):
+        return "sleep_stages"
     if re.search(r"睡眠|睡了|睡得|睡多久|睡几|睡了没|哪晚睡|几点睡|入睡", text):
         return "sleep_hours"
     if re.search(r"步数|走(?:了|得|多少|几步)", text):
@@ -247,6 +283,10 @@ def _fallback(text: str, state: dict) -> Decision:
         return Decision(intent="close")
     if "睡" in text and re.search(r"婴儿|宝宝|我家娃|新生儿|儿童|青少年|成人|老人|月龄|岁|合适|应该睡|需要睡", text):
         return Decision(intent="knowledge", area="sleep_by_age")
+    concept = local_concept(text)
+    if concept and not re.search(r"昨晚|昨天|今天|(?:过去|最近)\s*\d+\s*[天周月]|我的.{0,10}(?:是多少|有多少)", text):
+        area = "activity" if concept[0] is Metric.STEPS else "sleep_quality"
+        return Decision(intent="knowledge", area=area)
     if re.search(r"已经|刚刚|刚才", text) and action:
         return Decision(intent="acknowledge")
     if (action and re.search(r"需要|想|打算|准备|只有|只能|帮我|安排|今天|中午|待会", text)
@@ -256,8 +296,19 @@ def _fallback(text: str, state: dict) -> Decision:
         return Decision(intent="action", action=action, cadence=cadence, minutes=minutes)
     if re.search(r"走得|步数高|步数低", text) and metric and metric != "steps":
         return Decision(intent="compare", metric=metric)
-    if re.search(r"什么是|什么意思|区别|为什么|怎么回事|有何含义", text):
-        area = {"deep_sleep_hours": "sleep_stages", "sleep_hours": "sleep_quality", "steps": "activity"}.get(metric, "other")
+    stage_question = bool(metric == "sleep_stages" and re.search(
+        r"是什么|是什么意思|怎么理解|如何理解|解释一下|指的是|怎么分", text
+    ))
+    if re.search(r"什么是|什么意思|区别|为什么|怎么回事|有何含义", text) or stage_question:
+        area = {
+            "deep_sleep_hours": "sleep_stages",
+            "sleep_stages": "sleep_stages",
+            "rem_sleep_hours": "sleep_stages",
+            "light_sleep_hours": "sleep_stages",
+            "awake_minutes": "sleep_stages",
+            "sleep_hours": "sleep_quality",
+            "steps": "activity",
+        }.get(metric, "other")
         return Decision(intent="knowledge", area=area)
     if action == "nap" and re.search(r"昨天|记录|睡了|多久", text):
         return Decision(intent="acknowledge")
@@ -302,6 +353,36 @@ def _duration(hours: float) -> str:
     return " ".join(part for part in (f"{h} 小时" if h else "", f"{m} 分" if m or not h else "") if part)
 
 
+def _measure_display(metric: str, value: float) -> str:
+    if metric == "steps":
+        return f"{round(value):,} 步"
+    if metric == "resting_hr_bpm":
+        return f"{value:.1f} 次/分"
+    if metric == "hrv_ms":
+        return f"{value:.1f} 毫秒"
+    if metric in {"awake_minutes", "active_minutes", "wear_minutes"}:
+        return f"{round(value)} 分钟"
+    return _duration(value)
+
+
+def _source_line(provenance: dict | None, *, record_time: bool = True) -> str:
+    if provenance is None:
+        return "来源：未记录；最后同步：未知。"
+    sources = "、".join(provenance.get("sources", [])) or "未记录"
+    devices = "、".join(provenance.get("devices", [])) or "未提供"
+    zones = "、".join(provenance.get("timezones", [])) or "未记录"
+    parts = [
+        f"来源：{sources}", f"设备：{devices}", f"时区：{zones}",
+        f"最后同步：{provenance['synced_at']}",
+    ]
+    if record_time and provenance.get("in_window"):
+        start = provenance.get("recorded_start")
+        end = provenance.get("recorded_end") or provenance.get("recorded_last")
+        if start:
+            parts.append(f"原始记录：{start}" + (f" 至 {end}" if end and end != start else ""))
+    return "；".join(parts) + "。"
+
+
 def _age_guidance(text: str) -> tuple[str, ...] | None:
     if match := re.search(r"([0-9]+|[一二两三四五六七八九十]+)\s*(?:个)?\s*(月|岁)", text):
         number = _number(match[1])
@@ -324,7 +405,7 @@ class QibuAgent:
 
     def understand(self, text: str, state: dict) -> tuple[Decision, str]:
         fallback = _fallback(text, state)
-        if fallback.intent == "close":
+        if fallback.intent == "close" or (fallback.intent == "knowledge" and local_concept(text)):
             return fallback, "rules"
         if self.model:
             result = self.model.structured(_PROMPT, {"message": text, **state}, Decision.model_json_schema(), max_tokens=260)
@@ -416,7 +497,13 @@ class QibuAgent:
 
     def _read_records(self, decision: Decision, text: str, state: dict, as_of: date) -> tuple[Reply, dict]:
         previous = state.get("last_query")
-        metric = _metric(text) or decision.metric or (previous or {}).get("metric")
+        measured = _metric(text)
+        if measured is None and re.search(r"心率|心跳|heart\s*rate|\bpulse\b", text.lower()):
+            return Reply(
+                "目前只记录静息心率和 HRV，不是所有心率或心跳数据",
+                ("你想查静息心率，还是 HRV？",),
+            ), state
+        metric = measured or decision.metric or (previous or {}).get("metric")
         if metric is None and re.search(r"昨晚|昨天晚上|前晚|昨夜", text):
             metric = "sleep_hours"
         try:
@@ -425,31 +512,71 @@ class QibuAgent:
             return Reply("需要确认日期", (str(error),)), state
         if not metric:
             pending = {"last_query": {"start": window.start.isoformat(), "end": window.end.isoformat()}} if window else state
-            return Reply("你想查步数、睡眠，还是深睡？"), pending
+            return Reply("你想查睡眠、睡眠分期、深睡、步数，还是静息心率等可穿戴指标？"), pending
         if not window:
             return Reply(f"想查哪一天或哪段时间的{_METRICS[metric]}？"), {"last_query": {"metric": metric}}
         new_state = {"last_query": {"metric": metric, "start": window.start.isoformat(), "end": window.end.isoformat()}}
+        if metric == "sleep_stages":
+            return self._read_sleep_stages(window, new_state)
         if metric == "steps" and re.search(r"晚|夜间", text):
             return Reply("样例步数按整天记录", ("可以查同一天的全天步数。",)), new_state
         values = self.tools.measurements(metric, window)
-        source = f"样例日期 {window.start}" if window.days == 1 else f"样例日期 {window.start} 至 {window.end}"
+        provenance = self.tools.provenance(metric, window)
+        source = f"日期 {window.start}" if window.days == 1 else f"日期 {window.start} 至 {window.end}"
+        label = _METRICS[metric]
         if not values:
-            return Reply("这个日期范围没有相关记录", (source + "。",), agents=("DS",)), new_state
+            lines = [f"{source} 没有「{label}」记录，不能当作 0。"]
+            lines.append(_source_line(provenance, record_time=False))
+            return Reply("这个日期范围没有相关记录", tuple(lines), agents=("DS",), data_source=provenance), new_state
         if window.days == 1 and len(values) > 1:
-            return Reply("这一天有多条记录", (source + "。需要先确认要看哪条。",), agents=("DS",)), new_state
-        total = metric == "steps" and not re.search(r"平均|日均", text) and bool(re.search(r"一共|总共|合计|总步数|走了多少", text))
+            return Reply("这一天有多条记录", (source + "。需要先确认要看哪条。",), agents=("DS",),
+                         data_source=provenance), new_state
+        total = (metric in {"steps", "active_minutes"} and not re.search(r"平均|日均", text)
+                 and bool(re.search(r"一共|总共|合计|总步数|走了多少|总活动", text)))
         value = sum(values) if total else sum(values) / len(values)
-        display = f"{round(value):,} 步" if metric == "steps" else _duration(value)
-        label = ("全天" if metric == "steps" else "当晚") + _METRICS[metric] if window.days == 1 else _METRICS[metric] + ("合计" if total else "日均")
-        alignment = "，按入睡日查询" if metric != "steps" else ""
-        lines = [f"{source}{alignment}，有 {len(values)} 条记录。"]
-        if window.days == 1 and metric != "steps":
+        display = _measure_display(metric, value)
+        if window.days == 1:
+            prefix = "全天" if metric == "steps" else "当晚" if metric in SLEEP_METRICS else f"{window.start} "
+            title = f"{prefix}{label} {display}"
+        else:
+            title = f"{label}{'合计' if total else '日均'} {display}"
+        alignment = "，按入睡日查询" if metric in SLEEP_METRICS else ""
+        lines = [f"{source}{alignment}，有 {len(values)} 条记录，窗口共 {window.days} 天。"]
+        if window.days == 1 and metric in SLEEP_METRICS:
             if bedtime := self.tools.store.bedtime_minutes(window):
                 hour, minute = divmod(bedtime[0], 60)
                 lines.append(f"入睡时间 {hour:02d}:{minute:02d}。")
             if metric == "sleep_hours" and len(deep := self.tools.measurements("deep_sleep_hours", window)) == 1:
                 lines.append("深睡 " + _duration(deep[0]) + "。")
-        return Reply(f"{label} {display}", tuple(lines), agents=("DS",)), new_state
+        lines.append(_source_line(provenance))
+        return Reply(title, tuple(lines), agents=("DS",), data_source=provenance), new_state
+
+    def _read_sleep_stages(self, window: Window, new_state: dict) -> tuple[Reply, dict]:
+        parts = []
+        missing = []
+        for metric in ("deep_sleep_hours", "rem_sleep_hours", "light_sleep_hours", "awake_minutes"):
+            values = self.tools.measurements(metric, window)
+            if values:
+                parts.append(f"{_METRICS[metric]} {_measure_display(metric, sum(values) / len(values))}")
+            else:
+                missing.append(_METRICS[metric])
+        provenance = None
+        for metric in ("sleep_hours", "deep_sleep_hours", "rem_sleep_hours", "light_sleep_hours", "awake_minutes"):
+            candidate = self.tools.provenance(metric, window)
+            if candidate is not None and candidate.get("in_window"):
+                provenance = candidate
+                break
+        if not parts:
+            lines = [f"日期 {window.start} 至 {window.end} 没有睡眠分期记录，不能当作 0。"]
+            lines.append(_source_line(provenance, record_time=False))
+            return Reply("这个日期范围没有相关记录", tuple(lines), agents=("DS",),
+                         data_source=provenance), new_state
+        lines = ["，".join(parts) + "。"]
+        if missing:
+            lines.append("没有记录的分期：" + "、".join(missing) + "；不能当作 0。")
+        lines.append(_source_line(provenance))
+        title = "当晚睡眠分期" if window.days == 1 else "睡眠分期日均"
+        return Reply(title, tuple(lines), agents=("DS",), data_source=provenance), new_state
 
     def _explain(self, decision: Decision, text: str, state: dict) -> tuple[Reply, dict]:
         if decision.area == "sleep_by_age":
@@ -470,4 +597,7 @@ class QibuAgent:
         if not result.findings:
             return Reply("这轮没有查到可核实的资料", tuple(result.limitations), agents=("DE",)), {}
         return Reply("健康资料", tuple(item.quote for item in result.findings if item.quote),
-                     agents=("DE",), sources=tuple({"title": item.title, "url": item.url} for item in result.findings)), {}
+                     agents=("DE",), sources=tuple(
+                         {"title": f"{item.title} · {item.section}" if item.section else item.title, "url": item.url}
+                         for item in result.findings
+                     )), {}

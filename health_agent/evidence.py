@@ -2,12 +2,13 @@
 
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 from .domain import Metric
 from .ds_analysis import VerifiedComparison
 from .evidence_sources import EvidenceDocument, EvidenceSources, PopulationObservation, SourceUnavailable
-from .knowledge import LOCAL_KNOWLEDGE, KnowledgeBase
+from .knowledge import LOCAL_KNOWLEDGE, KnowledgeBase, KnowledgeResult, _tokens
 from .model import WorkflowModel
 from .skills import ActiveSkill, EvidenceSkillPolicy, skill_prompt
 
@@ -35,6 +36,32 @@ _OUTCOME = {
 }
 _TIME = re.compile(r"same[ -]night|following night|subsequent night|night following|evening and subsequent sleep", re.I)
 _STUDY_TIME = re.compile(r"\b(?:\d+[ -](?:week|month)s? (?:training|intervention)|long[ -]term intervention)\b", re.I)
+_CONCEPT_REQUEST = re.compile(r"什么是|是什么意思|是什么|啥意思|怎么(?:算|区分|理解|定义|记录)|如何(?:计算|定义|对应)|"
+                              r"(?:记录|记)什么|每周.{0,8}多少|解释一下|有什么区别|多长时间|至少几天|"
+                              r"留意哪些|有意义吗|是哪条|需要.{0,8}多久")
+_LOCAL_TOPICS = {
+    Metric.SLEEP: re.compile(r"睡眠维持效率|睡眠效率|入睡潜伏期|入睡后清醒|卧床时间|卧床时长|总睡眠时间|"
+                             r"睡眠日记|昼夜节律|睡眠压力|生物钟|睡眠不足|睡眠习惯|失眠|睡眠片段|"
+                             r"深睡|规律作息|睡眠环境|睡眠质量|睡眠时长|睡前手机|午睡|夜班|"
+                             r"REM\s*(?:睡眠比例|潜伏期)|(?a:\b(?:WASO|SOL|TST|TIB)\b)", re.I),
+    Metric.STEPS: re.compile(r"统计时间窗|时间区间|time interval|身体活动强度|身体活动|体适能|每周有氧|有氧运动|有氧活动|"
+                             r"力量训练|力量练习|肌力练习|柔韧训练|平衡活动|平衡训练|肌肉强化|久坐行为|久坐|"
+                             r"中等强度|高强度|步数", re.I),
+}
+_QUERY_FILLER = set(_tokens(
+    "我想知道 可以 能否 能不能 为什么 是什么 怎么看 怎么解释 怎么理解 "
+    "怎么判断 能不能 有哪些 多少 有没有 有没有影响 一般 一下 我们 这样 这个 那个 哪一种 睡眠 睡觉 步数"
+))
+_BGE_RERANK_MIN_LOGIT = -4.5
+_CLAIM = re.compile(r"^([^。！？?]{2,55}?)(?:能让|可以让|会让|必然导致|准确预测|推断|鉴别|换算)([^。！？?]+)")
+_LOCAL_ALIASES = (
+    (Metric.SLEEP, "WASO", re.compile(r"睡(?:着|了|熟)以后.{0,15}(?:醒着|醒来|又醒)|夜里醒着.{0,10}(?:加起来|累计)")),
+    (Metric.SLEEP, "睡眠效率", re.compile(r"(?:在床|躺).{0,12}(?:实际|真|真正).{0,6}睡.{0,10}(?:占|比例)")),
+    (Metric.SLEEP, "入睡潜伏期", re.compile(r"从(?:关灯|躺下|上床).{0,12}(?:睡着|入睡).{0,8}(?:多久|时间|叫)")),
+    (Metric.SLEEP, "睡前手机", re.compile(r"睡前.{0,8}(?:手机|屏幕|电子产品)")),
+    (Metric.SLEEP, "睡眠环境", re.compile(r"卧室.{0,10}(?:温度|光线|安静|环境)")),
+)
+_CANONICAL_TERMS = {"肌力练习": "力量练习", "平衡活动": "平衡训练", "卧床时间": "卧床时长", "time interval": "时间区间"}
 
 
 def asks_public_evidence(question: str) -> bool:
@@ -47,6 +74,20 @@ def needs_evidence(question: str) -> bool:
     return not _METHOD.search(question) and bool(re.search(r"什么是|为什么|是什么意思|影响|有关系", question))
 
 
+def local_concept(question: str) -> tuple[Metric, str] | None:
+    if _RESEARCH.search(question) or _FRESH.search(question):
+        return None
+    for metric, term, pattern in _LOCAL_ALIASES:
+        if pattern.search(question):
+            return metric, term
+    if not _CONCEPT_REQUEST.search(question):
+        return None
+    for metric, pattern in _LOCAL_TOPICS.items():
+        if match := pattern.search(question):
+            return metric, _CANONICAL_TERMS.get(match[0].casefold(), match[0])
+    return None
+
+
 @dataclass(frozen=True)
 class EvidenceScope:
     metric: Metric
@@ -56,14 +97,23 @@ class EvidenceScope:
     place: tuple[str, str] | None
     alignment: str = "bedtime_day"
     fresh: bool = False
+    local_topic: str = ""
+    question: str = ""
 
     @classmethod
     def from_question(cls, metric: Metric, question: str, *, joint: bool = False, outcome: str | None = None,
                       alignment: str = "bedtime_day"):
         place = next(((entity, label) for pattern, entity, label in _PLACES if pattern.search(question)), None)
-        population = bool(_POPULATION.search(question) or (place and re.search(r"数据|统计|比例|少于|居民", question)))
+        concept = local_concept(question) if not joint else None
+        population = not concept and bool(_POPULATION.search(question) or (place and re.search(r"数据|统计|比例|少于|居民", question)))
         return cls(metric, outcome or ("deep_sleep_hours" if _DEEP.search(question) else "sleep_hours"),
-                   joint, population, place, alignment, bool(_FRESH.search(question)))
+                   joint, population, place, alignment, bool(_FRESH.search(question)), concept[1] if concept else "",
+                   question)
+
+    def public_context(self) -> dict:
+        scope = asdict(self)
+        scope.pop("question")
+        return scope
 
 
 @dataclass(frozen=True)
@@ -87,6 +137,8 @@ class Finding:
     publication_type: str = ""
     scope_notes: tuple[str, ...] = ()
     population_statistic: PopulationObservation | None = None
+    passage_id: str = ""
+    section: str = ""
 
 
 @dataclass(frozen=True)
@@ -177,6 +229,8 @@ def _searches(scope: EvidenceScope, policy: EvidenceSkillPolicy) -> tuple[tuple[
 
 
 def _local_query(scope: EvidenceScope) -> str:
+    if scope.local_topic:
+        return scope.local_topic
     if scope.joint:
         outcome = ("深睡 慢波睡眠 deep sleep slow wave sleep" if scope.outcome == "deep_sleep_hours"
                    else "睡眠时长 总睡眠时间 sleep duration total sleep time")
@@ -189,12 +243,21 @@ def _local_query(scope: EvidenceScope) -> str:
 
 
 def _fit(scope: EvidenceScope, doc: EvidenceDocument) -> str:
-    text = doc.title + " " + doc.text
+    text = doc.search_text
+    claim = _CLAIM.search(scope.question) if not scope.joint else None
+    if claim:
+        available = set(_tokens(text))
+        terms = [set(_tokens(part)) - _QUERY_FILLER for part in claim.groups()]
+        if any(term and term.isdisjoint(available) for term in terms):
+            return ""
+    if scope.local_topic and doc.source == LOCAL_KNOWLEDGE:
+        term = re.sub(r"\s+", "", scope.local_topic).casefold()
+        return "context" if term in re.sub(r"\s+", "", text).casefold() else ""
     if doc.source == LOCAL_KNOWLEDGE:
         steps = bool(_ACTIVITY.search(text) or re.search(r"步数|计步|步行|身体活动", text))
         outcome = bool(_OUTCOME[scope.outcome].search(text) or
                        (re.search(r"深睡|慢波睡眠|睡眠分期", text) if scope.outcome == "deep_sleep_hours"
-                        else re.search(r"睡眠时长|总睡眠|睡眠时间|睡眠质量|健康睡眠", text)))
+                        else re.search(r"睡眠|入睡|就寝|清醒|起床|夜醒|作息|昼夜节律|生物钟|夜班|困倦", text)))
         matched = steps and outcome if scope.joint else steps if scope.metric is Metric.STEPS else outcome
         return "context" if matched else ""
     if scope.joint:
@@ -211,6 +274,23 @@ def _fit(scope: EvidenceScope, doc: EvidenceDocument) -> str:
     if doc.source == "MedlinePlus.gov" and not _SLEEP.search(doc.title):
         return ""
     return "context" if _OUTCOME["sleep_hours"].search(text) else ""
+
+
+def _local_support(scope: EvidenceScope, result: KnowledgeResult, doc: EvidenceDocument) -> bool:
+    if not _fit(scope, doc):
+        return False
+    if scope.joint or not scope.question:
+        return True
+    if result.relevance is not None:
+        return result.relevance.get(doc.passage_id, float("-inf")) >= _BGE_RERANK_MIN_LOGIT
+    if scope.local_topic:
+        return True
+    if scope.outcome == "deep_sleep_hours" and re.search(r"哪种阶段|什么阶段|算沉", scope.question):
+        return True
+    # Without a cross-encoder, require overlap on specific terms, beyond just the metric name.
+    terms = {word for word in _tokens(scope.question) if len(word) > 1} - _QUERY_FILLER
+    overlap = terms.intersection(_tokens(doc.search_text))
+    return len(overlap) >= 2 and len(overlap) >= len(terms) * 0.3
 
 
 def _scope_notes(scope: EvidenceScope, doc: EvidenceDocument) -> tuple[str, ...]:
@@ -245,10 +325,11 @@ def _excerpt(doc: EvidenceDocument, scope: EvidenceScope) -> str:
 
 class EvidenceResearch:
     def __init__(self, sources: EvidenceSources, model: WorkflowModel | None = None,
-                 knowledge: KnowledgeBase | None = None):
+                 knowledge: KnowledgeBase | None = None, *, trace: Callable[[dict], None] | None = None):
         self.sources = sources
         self.model = model
         self.knowledge = knowledge
+        self.trace = trace
 
     def _choose(self, scope: EvidenceScope, searches: tuple[Search, ...], gap: str, skill: ActiveSkill | None,
                 *, ordered: bool = False) -> tuple[Search, bool]:
@@ -256,7 +337,7 @@ class EvidenceResearch:
             return searches[0], False
         schema = {"type": "object", "properties": {"id": {"enum": [search.name for search in searches]}},
                   "required": ["id"], "additionalProperties": False}
-        result = self.model.structured(skill_prompt(_PLAN_PROMPT, skill), {"scope": asdict(scope), "gap": gap,
+        result = self.model.structured(skill_prompt(_PLAN_PROMPT, skill), {"scope": scope.public_context(), "gap": gap,
                                                      "options": [asdict(item) for item in searches]}, schema)
         selected = next((item for item in searches if result and result.get("id") == item.name), None)
         return (selected, True) if selected else (searches[0], False)
@@ -300,7 +381,7 @@ class EvidenceResearch:
                 "required": ["id", "quote"], "additionalProperties": False}, "maxItems": 3}},
                 "required": ["quotes"], "additionalProperties": False}
             response = self.model.structured(skill_prompt(_EXAMINE_PROMPT, skill, reference="source-fit.md"), {
-                "scope": asdict(scope),
+                "scope": scope.public_context(),
                 "sources": [{"id": i, "title": doc.title, "text": doc.text, "fit": fit}
                             for i, (doc, fit, _) in enumerate(selected)],
             }, schema)
@@ -314,7 +395,8 @@ class EvidenceResearch:
                         and (selected[i][0].source != LOCAL_KNOWLEDGE or len(text) <= 180)):
                     quotes[i] = text
         findings = tuple(Finding(doc.source, doc.title, doc.url, fit, quotes.get(i) or _excerpt(doc, scope),
-                                 doc.year, doc.publication_type, notes)
+                                 doc.year, doc.publication_type, notes,
+                                 passage_id=doc.passage_id, section=doc.section)
                          for i, (doc, fit, notes) in enumerate(selected))
         return findings, bool(quotes)
 
@@ -324,6 +406,7 @@ class EvidenceResearch:
         limitations: list[str] = []
         population_findings = []
         used_model = False
+        local_trace = None
 
         if scope.population:
             if not scope.place:
@@ -356,13 +439,17 @@ class EvidenceResearch:
             if self.knowledge is not None:
                 query = _local_query(scope)
                 try:
-                    result = self.knowledge.search(query)
+                    raw = scope.question or query
+                    lexical_query = f"{query} {raw}" if scope.local_topic or scope.joint else raw
+                    result = self.knowledge.search(raw, limit=5, lexical_query=lexical_query,
+                                                   trace=self.trace is not None)
                 except (sqlite3.Error, ValueError):
                     investigations.append(Investigation(0, "local_kb", query, "unavailable",
                                                          detail="无法读取本地检索索引"))
                 else:
-                    matches = [doc for doc in result.documents if _fit(scope, doc)]
-                    documents.update((doc.url, doc) for doc in matches)
+                    local_trace = result.trace
+                    matches = [doc for doc in result.documents if _local_support(scope, result, doc)]
+                    documents.update((doc.passage_id or doc.url, doc) for doc in matches)
                     investigations.append(Investigation(0, "local_kb", query, "ok" if matches else "empty",
                                                          len(matches), result.mode))
                     if matches:
@@ -377,8 +464,7 @@ class EvidenceResearch:
                 used_model |= planned
                 docs = self._investigate(choice, round_number, investigations)
                 for doc in docs:
-                    if doc.url not in documents or documents[doc.url].source == LOCAL_KNOWLEDGE:
-                        documents[doc.url] = doc
+                    documents.setdefault(doc.url, doc)
                 fits = [_fit(scope, doc) for doc in documents.values() if doc.source != LOCAL_KNOWLEDGE]
                 if "direct" in fits or (not scope.joint and any(fits)):
                     break
@@ -396,6 +482,15 @@ class EvidenceResearch:
             elif not findings:
                 limitations.append("本轮没有找到可核实的外部资料。")
 
+        if self.trace is not None:
+            self.trace({
+                "local": asdict(local_trace) if local_trace is not None else None,
+                "investigations": [{"tool": item.tool, "status": item.status, "count": item.found,
+                                    "mode": item.detail if item.tool == "local_kb" else ""}
+                                   for item in investigations],
+                "cited": [{"passage_id": item.passage_id, "section": item.section, "source": item.source,
+                           "fit": item.fit} for item in findings],
+            })
         topic = "步数与当晚睡眠" if scope.joint else scope.metric.label
         return EvidenceReport(topic, tuple(investigations), tuple(population_findings) + findings,
                               tuple(limitations), personal_observation, used_model, personal_analysis)

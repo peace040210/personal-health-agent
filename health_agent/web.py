@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import shutil
+import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -34,6 +36,7 @@ from .orchestrator import Orchestrator, RunProgress
 from .presentation import turn_details
 from .qibu import ActionConflict, QibuAgent, QibuTools, Reply, lunch_budget_declaration
 from .qibu_memory import MemoryConflict, QibuMemory
+from .reranker import LocalReranker, Reranker
 from .skills import SkillRegistry
 from .store import Store
 
@@ -52,6 +55,11 @@ class WebConfig:
     skills: SkillRegistry | None = None
     qibu_dir: Path | None = None
     qibu_home: bool = False
+    qibu_seed_db: Path | None = None
+    qibu_today: date | None = None
+    evidence_kb: Path | None = None
+    reranker: Reranker | None = None
+    rag_trace_file: Path | None = None
 
 
 class ChatRequest(BaseModel):
@@ -108,11 +116,34 @@ class DemoRuntime:
         self.directory = directory
         self.seed = directory / "seed.sqlite3"
         examples = config.project / "examples"
-        with closing(Store(self.seed)) as store:
-            self.days = store.import_csv(examples / "google_pha" / "summary.csv")
-            self.as_of = store.last_observation(Metric.SLEEP, date.max)
+        if config.qibu_seed_db is not None:
+            seed = Path(config.qibu_seed_db)
+            if not seed.is_file():
+                raise ValueError(f"找不到栖步数据文件：{seed}")
+            with closing(sqlite3.connect(seed)) as source, closing(sqlite3.connect(self.seed)) as target:
+                source.backup(target)
+            self.seed.chmod(0o600)
+            with closing(Store(self.seed)) as store:
+                self.days = store.db.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT day FROM daily UNION SELECT day FROM wearable_metrics
+                    )
+                """).fetchone()[0]
+                last = store.db.execute("""
+                    SELECT MAX(day) FROM (
+                        SELECT day FROM daily UNION ALL SELECT day FROM wearable_metrics
+                    )
+                """).fetchone()[0]
+                self.as_of = date.fromisoformat(last) if last else None
+        else:
+            with closing(Store(self.seed)) as store:
+                self.days = store.import_csv(
+                    examples / "google_pha" / "summary.csv",
+                    source="Google PHA 合成样例", device="合成数据", timezone="Asia/Shanghai",
+                )
+                self.as_of = store.last_observation(Metric.SLEEP, date.max)
         if self.as_of is None:
-            raise ValueError("公开演示数据里没有睡眠记录。")
+            raise ValueError("数据里没有可用于相对日期的睡眠或可穿戴记录。")
         self.sessions: dict[UUID, Lock] = {}
         self.qibu_sessions: WeakValueDictionary[UUID, Lock] = WeakValueDictionary()
         self.sessions_lock = Lock()
@@ -120,8 +151,13 @@ class DemoRuntime:
         self.qibu_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.memory = QibuMemory(self.qibu_dir)
         self.skills = config.skills or SkillRegistry()
-        self.knowledge = KnowledgeBase(directory / "evidence.sqlite3")
-        self.knowledge.import_jsonl(examples / "evidence_kb.jsonl")
+        self.knowledge = KnowledgeBase(config.evidence_kb or directory / "evidence.sqlite3",
+                                       reranker=config.reranker)
+        if config.evidence_kb is None:
+            self.knowledge.import_jsonl(examples / "evidence_kb.jsonl")
+        elif not self.knowledge.path.is_file():
+            raise ValueError("找不到证据索引，请先用 kb-import 建库。")
+        self.rag_trace_lock = Lock()
         self.sources = EvidenceSources.from_environment() if config.online_evidence else LocalEvidenceOnly()
         self.replay = _read_sample("joint.json")
         self.evolution = _read_sample("evolution.json")
@@ -144,6 +180,24 @@ class DemoRuntime:
         with lock, closing(Store(database)) as store:
             yield store
 
+    def research(self, *, channel: str, request_id: str) -> EvidenceResearch:
+        path = self.config.rag_trace_file
+        trace = None
+        if path is not None:
+            def trace(record: dict) -> None:
+                entry = {"at": datetime.now(ZoneInfo("UTC")).isoformat(), "channel": channel,
+                         "request_id": request_id, **record}
+                try:
+                    with self.rag_trace_lock:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                        with os.fdopen(fd, "a", encoding="utf-8") as file:
+                            if os.name == "posix":
+                                os.fchmod(file.fileno(), 0o600)
+                            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                except OSError:
+                    _LOGGER.warning("无法写入本地 RAG 调试记录")
+        return EvidenceResearch(self.sources, self.config.model, self.knowledge, trace=trace)
+
     def core(self, store: Store, evidence: EvidenceResearch | None = None) -> Orchestrator:
         model = self.config.model
         return Orchestrator(
@@ -154,13 +208,20 @@ class DemoRuntime:
 
     def chat(self, session: UUID, message: str, on_progress: Callable[[RunProgress], None] | None = None) -> dict:
         with self.session_store(session) as store:
-            agent = self.core(store)
+            agent = self.core(store, self.research(channel="workbench", request_id=str(uuid4())))
             turn = agent.run(message, str(session), self.as_of, on_progress=on_progress)
             return {"mode": "live", "question": message, "reply": turn.reply,
                     "details": turn_details(turn, include_code=False)}
 
 
 def create_app(config: WebConfig = WebConfig()) -> FastAPI:
+    consumer = config.project / "user-web" / "dist"
+    frontend = config.frontend or config.project / "web" / "dist"
+    if config.rag_trace_file is not None:
+        trace_path = config.rag_trace_file.resolve()
+        if any(trace_path.is_relative_to(directory.resolve()) for directory in (consumer, frontend)):
+            raise ValueError("RAG 调试文件必须放在静态网页目录之外。")
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         with TemporaryDirectory(prefix="personal-health-demo-") as directory:
@@ -187,7 +248,8 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     def overview():
         demo = app.state.demo
         return {
-            "dataset": {"days": demo.days, "as_of": demo.as_of, "synthetic": True},
+            "dataset": {"days": demo.days, "as_of": demo.as_of,
+                        "synthetic": config.qibu_seed_db is None},
             "capabilities": {"joint_live": config.model is not None and PythonSandbox().available,
                              "model": config.model is not None, "online_evidence": config.online_evidence},
             "replay": demo.replay,
@@ -236,7 +298,7 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
         return app.state.demo.evolution
 
     def today() -> date:
-        return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        return config.qibu_today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
     def owned(request: Request, session: UUID, *, create: bool = True):
         runtime = app.state.demo
@@ -289,7 +351,7 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                               ("确认后，之后的会话可以用这个限制安排午休或午间行动。",),
                               intent="memory", memory_draft=draft)
             else:
-                evidence = EvidenceResearch(runtime.sources, config.model, runtime.knowledge)
+                evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
                 agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills, config.model,
                                   (remembered or {}).get("minutes"))
                 reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
@@ -325,14 +387,12 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
             raise HTTPException(409, str(error)) from error
         return {"memory": runtime.memory.get(owner)}
 
-    consumer = config.project / "user-web" / "dist"
     if (consumer / "index.html").is_file():
         app.mount("/qibu", StaticFiles(directory=consumer, html=True), name="qibu")
         if config.qibu_home:
             @app.get("/", include_in_schema=False)
             def qibu_root():
                 return RedirectResponse("/qibu/")
-    frontend = config.frontend or config.project / "web" / "dist"
     if (frontend / "index.html").is_file():
         app.mount("/", StaticFiles(directory=frontend, html=True), name="demo")
     elif not (config.qibu_home and (consumer / "index.html").is_file()):
@@ -353,9 +413,14 @@ def main() -> None:
     model_options.add_argument("--model", help="Ollama 模型名")
     model_options.add_argument("--deepseek-env", type=Path, help="本地 DeepSeek 配置文件")
     parser.add_argument("--online-evidence", action="store_true", help="允许检索外部公开证据")
+    parser.add_argument("--evidence-kb", type=Path, help="载入 kb-import 建好的本地证据索引")
+    parser.add_argument("--reranker", help="已下载的本地 Transformers 精排模型或目录")
+    parser.add_argument("--rag-trace-file", type=Path, help="将检索顺序写入本机文件，不进入聊天响应")
     parser.add_argument("--skill-root", type=Path)
     parser.add_argument("--de-version", default="v1")
     parser.add_argument("--qibu-data-dir", type=Path, help="为栖步保存会话与行动的本地目录")
+    parser.add_argument("--qibu-seed-db", type=Path,
+                        help="用已经导入数据的 SQLite 文件作为栖步会话的数据种子")
     parser.add_argument("--qibu-home", action="store_true", help="根路径打开栖步用户端")
     options = parser.parse_args()
     model = Ollama(options.model) if options.model else None
@@ -363,7 +428,11 @@ def main() -> None:
         model = DeepSeekWorkflow(options.deepseek_env)
     skills = SkillRegistry(options.skill_root, {"DE": options.de_version})
     config = WebConfig(model=model, tool_model=model, online_evidence=options.online_evidence, skills=skills,
-                       qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home)
+                       qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home,
+                       qibu_seed_db=options.qibu_seed_db,
+                       evidence_kb=options.evidence_kb,
+                       reranker=LocalReranker(options.reranker) if options.reranker else None,
+                       rag_trace_file=options.rag_trace_file)
     uvicorn.run(create_app(config), host=options.host, port=options.port, proxy_headers=False)
 
 

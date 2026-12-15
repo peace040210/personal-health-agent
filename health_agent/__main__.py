@@ -18,7 +18,7 @@ from .model import DeepSeekWorkflow, Ollama
 from .orchestrator import Orchestrator, Turn
 from .presentation import turn_details
 from .sdk import HealthTools
-from .skill_evolution import evaluate_de, evaluation_summary, evolve_de
+from .skill_evolution import evaluate_de, evaluate_golden, evaluation_summary, evolve_de
 from .skills import SkillRegistry
 from .store import Store
 
@@ -96,6 +96,12 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     import_parser = commands.add_parser("import", help="导入日记录 CSV 或 Google PHA summary.csv")
     import_parser.add_argument("file", type=Path)
+    import_parser.add_argument("--source", help="数据来源标签，默认使用文件名")
+    import_parser.add_argument("--device", help="设备标签，例如 Apple Watch")
+    import_parser.add_argument("--timezone", default="Asia/Shanghai", help="记录使用的时区标签")
+    apple_parser = commands.add_parser("import-apple-health", help="导入 Apple Health 的 export.xml 或 export.zip")
+    apple_parser.add_argument("file", type=Path)
+    apple_parser.add_argument("--source-name", help="只导入 sourceName 等于该值的记录")
     kb_parser = commands.add_parser("kb-import", help="把 JSONL 证据资料导入本地知识库")
     kb_parser.add_argument("file", type=Path)
     kb_parser.add_argument("--embed-model", help="用本机 Ollama embedding 模型建立向量索引，可选")
@@ -118,9 +124,19 @@ def main() -> int:
         role.add_argument("--metric", choices=tuple(Metric), default=Metric.SLEEP)
     de.add_argument("--joint", action="store_true", help="按步数与当晚睡眠的联合问题检索")
     skill_eval = commands.add_parser("eval-de", help="用固定合成检索回放评测 DE Skill")
-    skill_eval.add_argument("--split", choices=("dev", "val", "test"), default="dev")
+    skill_eval.add_argument("--split", choices=("dev", "val", "test", "golden"), default="dev")
+    hc_eval = commands.add_parser("eval-hc", help="通过用户端 API 验收多轮教练与记忆")
+    hc_eval.add_argument("--output", required=True, type=Path, help="报告目录")
+    hc_eval.add_argument("--case", action="append", default=[], help="仅运行指定用例，可重复指定")
+    hc_eval.add_argument("--workers", type=int, choices=range(1, 5), default=1)
+    judge = hc_eval.add_mutually_exclusive_group()
+    judge.add_argument("--judge-deepseek-env", type=Path, help="评审模型使用的 DeepSeek 配置")
+    judge.add_argument("--judge-model", help="评审模型使用的本机 Ollama 模型")
+    hc_eval.add_argument("--from-report", type=Path, help="读取已保存的答复，复评或汇总人工审阅")
+    hc_eval.add_argument("--human-labels", type=Path, help="已填写的人工复核 JSON")
     evolve = commands.add_parser("evolve-de", help="离线提出、复测和暂存 DE Skill 版本")
     evolve.add_argument("--output", required=True, type=Path)
+    evolve.add_argument("--parent", help="指定父版本，默认继承输出目录最近发布的 DE 版本")
     evolve.add_argument("--generations", type=int, default=3)
     evolve.add_argument("--candidates", type=int, default=2)
     evolve.add_argument("--no-experience", action="store_true", help="不读取或写入跨次运行的进化经验")
@@ -143,7 +159,14 @@ def main() -> int:
             if not separator or not version or role in versions:
                 raise ValueError("Skill 版本请按 DS=v1、DE=v1 或 HC=v1 指定，每个角色最多一次。")
             versions[role] = version
-        skills = SkillRegistry(options.skill_root, versions) if (
+        skill_root = options.skill_root
+        if options.command == "evolve-de" and options.parent is not None:
+            if versions.get("DE", options.parent) != options.parent:
+                raise ValueError("--parent 和 --skill-version DE 指定了不同的父版本。")
+            versions["DE"] = options.parent
+            if skill_root is None and options.parent != "v1":
+                skill_root = options.output
+        skills = SkillRegistry(skill_root, versions) if (
             options.skills or options.skill_root or versions
             or options.command in {"skills-list", "skill-run", "eval-de", "evolve-de"}
         ) else None
@@ -151,15 +174,21 @@ def main() -> int:
             print(json.dumps([asdict(item) for item in skills.metadata], ensure_ascii=False, indent=2))
             return 0
         if options.command == "eval-de":
-            print(json.dumps(evaluation_summary(evaluate_de(skills, options.split)), ensure_ascii=False, indent=2))
+            results = evaluate_golden(skills) if options.split == "golden" else evaluate_de(skills, options.split)
+            print(json.dumps(evaluation_summary(results), ensure_ascii=False, indent=2))
             return 0
+        if options.command == "eval-hc":
+            from .hc_eval import run_hc_cli
+
+            return run_hc_cli(options, skills)
         model = Ollama(options.model) if options.model else None
         workflow_model = DeepSeekWorkflow(options.deepseek_env) if options.deepseek_env else None
         if options.command == "evolve-de":
             report = evolve_de(workflow_model or model, skills, options.output, generations=options.generations,
-                               candidates=options.candidates, use_experience=not options.no_experience)
+                               candidates=options.candidates, use_experience=not options.no_experience,
+                               parent=versions.get("DE"))
             print(json.dumps(report, ensure_ascii=False, indent=2))
-            return int(report["status"] in {"no_valid_proposals", "holdout_rejected"})
+            return int(report["status"] in {"no_valid_proposals", "holdout_rejected", "golden_rejected"})
         knowledge = KnowledgeBase(options.evidence_kb) if options.evidence_kb else None
         if options.command == "kb-import":
             if knowledge is None:
@@ -207,8 +236,13 @@ def main() -> int:
             return 0
         with closing(Store(options.db)) as store:
             if options.command == "import":
-                result = HealthTools(store).call("import_daily_records", {"path": str(options.file)})
-                print(f"已导入 {result['days']} 天记录。")
+                days = store.import_csv(options.file, source=options.source, device=options.device,
+                                        timezone=options.timezone)
+                print(f"已导入 {days} 天记录。")
+                return 0
+            if options.command == "import-apple-health":
+                result = store.import_apple_health(options.file, source_name=options.source_name)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             agent = Orchestrator(store, model, **backends)
             if options.message is not None:

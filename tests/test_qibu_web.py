@@ -60,6 +60,40 @@ class QibuAgentWebTest(unittest.TestCase):
         self.assertEqual(reply["agents"], ["DE"])
         self.assertIn("nhlbi.nih.gov", reply["sources"][0]["url"])
 
+    def test_real_chat_uses_prebuilt_index_without_exposing_private_retrieval_trace(self):
+        from health_agent.knowledge import KnowledgeBase
+
+        class Reranker:
+            def score(self, question, passages):
+                return [10 if "WASO（wake" in passage else 0 for passage in passages]
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            index = root / "evidence.sqlite3"
+            trace = root / "rag-trace.jsonl"
+            corpus = Path(__file__).resolve().parents[1] / "examples" / "evidence_kb.jsonl"
+            KnowledgeBase(index).import_jsonl(corpus)
+            config = WebConfig(evidence_kb=index, reranker=Reranker(), rag_trace_file=trace)
+            with TestClient(create_app(config)) as client:
+                sid = str(uuid4())
+                for question in ("WASO 是什么意思？", "睡眠效率怎么算？"):
+                    answer = self.chat(client, sid, question)
+                    self.assertEqual(answer["agents"], ["DE"])
+                    self.assertTrue(answer["sources"])
+                    self.assertNotIn("retrieval", answer)
+                    self.assertNotIn("local", answer)
+                record = self.chat(client, sid, "昨天我睡了多久？")
+                self.assertEqual(record["agents"], ["DS"])
+                self.assertNotIn("rag-trace.jsonl", client.get("/api/qibu/session", params={"session_id": sid}).text)
+                self.assertEqual(client.get("/rag-trace.jsonl").status_code, 404)
+            entries = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(entries[0]["channel"], "qibu")
+            self.assertEqual(entries[0]["local"]["rerank_status"], "applied")
+            self.assertIn("mesa-nsrr_waso_f1", entries[0]["local"]["selected"])
+            self.assertNotIn("WASO 是什么意思", trace.read_text())
+            self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
+
     def test_revised_action_requires_confirmation_and_persists(self):
         sid, other = str(uuid4()), str(uuid4())
         with TemporaryDirectory() as temp:

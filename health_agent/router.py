@@ -5,7 +5,7 @@ from hashlib import md5
 from math import sqrt
 
 from .domain import Context, Intent, Journey, Metric, Route, Status, Task, Window
-from .evidence import asks_public_evidence, needs_evidence
+from .evidence import asks_public_evidence, local_concept, needs_evidence
 from .model import IntentModel
 
 
@@ -154,10 +154,12 @@ def _target(clause: str, metric: Metric) -> float | None:
 
 
 class Router:
-    def __init__(self, model: IntentModel | None = None, *, evidence: bool = False, coaching: bool = False):
+    def __init__(self, model: IntentModel | None = None, *, evidence: bool = False, coaching: bool = False,
+                 local_knowledge: bool = False):
         self.model = model
         self.evidence = evidence
         self.coaching = coaching
+        self.local_knowledge = local_knowledge
 
     def plan(self, message: str, context: Context, today: date) -> Route:
         message = re.sub(r"(?<=\d),(?=\d{3}\b)", "", message)
@@ -202,19 +204,20 @@ class Router:
             paired = _is_paired(clause)
             public_question = self.evidence and asks_public_evidence(clause)
             personal = bool(_WINDOW.search(clause) or re.search(r"我的|结合.*记录|根据.*记录|这些记录", clause))
+            concept = local_concept(clause) if self.local_knowledge and not personal and not paired else None
             asks_for_definition = self.evidence and bool(re.search(r"什么是|是什么意思", clause))
             unsupported = _UNSUPPORTED.search(clause)
             supports_deep_sleep = unsupported and unsupported[0] in {"深睡", "深度睡眠"} and (public_question or asks_for_definition)
             bedtime_goal = self.coaching and re.search(r"想|希望|改善|调整|规律|制定", clause) and "入睡时间" in clause
             wants_coaching = self.coaching and bool(_JOINT_COACH.search(clause))
-            if unsupported and not (paired or supports_deep_sleep or bedtime_goal or _NEGATION.search(clause)):
+            if unsupported and not (paired or supports_deep_sleep or bedtime_goal or concept or _NEGATION.search(clause)):
                 clarification = "目前可以帮你分析睡眠时长、步数和相应目标。"
                 continue
-            if public_question and (measured or last_metrics) and (not paired or not personal) and not wants_coaching:
+            if (concept or (public_question and (measured or last_metrics) and (not paired or not personal))) and not wants_coaching:
                 status = Status.NEGATED if _NEGATION.search(clause) else Status.DEFERRED if conditional else Status.ACTIVE
                 if status is Status.ACTIVE and _BACKGROUND.search(clause) and not _PROMPT.search(clause):
                     status = Status.BACKGROUND
-                metrics = measured or last_metrics
+                metrics = (concept[0],) if concept else measured or last_metrics
                 tasks.append(Task(Intent.EXPLAIN, status, index, metrics[:1] if paired else metrics,
                                   evidence_question=clause, evidence_joint=paired))
                 continue
