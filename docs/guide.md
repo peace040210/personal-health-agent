@@ -135,6 +135,38 @@ python3 -m health_agent --trace chat --as-of 2026-11-22 '根据本周记录复�
 
 `chat` 省略问题时进入多轮对话。`--session` 用于选择对话，目标保存在同一份数据库里。`--db` 可指定不同的 SQLite 文件。默认数据库是项目目录的 `health.sqlite3`，属于本地单用户存储。
 
+## 可穿戴指标、来源与缺失
+
+除了原有的睡眠时长和步数，导入器现在也读取 Google PHA `summary.csv` 中的睡眠分期、静息心率、HRV 和活动分钟。支持的可选 CSV 列与标准指标名如下；单位在存储前换算：
+
+| CSV 列 | 标准指标 | 单位或口径 |
+| --- | --- | --- |
+| `deep_sleep_minutes` | `deep_sleep_hours` | 小时 |
+| `rem_sleep_minutes` | `rem_sleep_hours` | 小时 |
+| `light_sleep_minutes` | `light_sleep_hours` | 小时 |
+| `awake_minutes` | `awake_minutes` | 分钟 |
+| `resting_heart_rate` | `resting_hr_bpm` | 次/分 |
+| `heart_rate_variability` | `hrv_ms` | 毫秒；由原列提供，项目未统一其算法 |
+| `active_zone_minutes` | `active_minutes` | 分钟；合成表的 `active_zone_minutes` |
+| `wear_minutes` / `wear_time_minutes` | `wear_minutes` | 分钟；来源提供时导入 |
+
+`import` 的 `--source`、`--device` 和 `--timezone` 记录每批数据的来源、设备与时区，默认来源为文件名、设备为空、时区为 `Asia/Shanghai`。`synced_at` 是导入时刻（UTC），不是测量时刻。空白单元格不会被写成 0，也不会删除此前已有的同一指标；有值的同一 `(日期, 指标)` 会覆盖旧值。因此重复导入同一份文件不会把值相加或翻倍。
+
+CSV 中的 `datetime` 或 `date` 是来源给这一天指定的日期。睡眠相关行的归属日优先取可解析的 `bed_time` 所在日期（即入睡日）；没有 `bed_time` 时回退到该日期。非睡眠指标使用记录的日期。`bed_time` 和 `wake_up_time` 同时作为原始记录起止时间保留。回答里的“原始记录”用于回查这些时间；它不是新推断出来的事件时间。
+
+Apple Health 的 `export.xml` 或 iPhone 健康 App 导出的 `.zip` 可以用下面的入口导入。支持睡眠分析、静息心率、HRV（SDNN）、Apple Exercise Time 和步数：
+
+```sh
+python3 -m health_agent --db wearable.sqlite3 import-apple-health ~/Downloads/apple_health_export.zip
+python3 -m health_agent.web --qibu-home --qibu-seed-db wearable.sqlite3
+```
+
+Apple 的睡眠记录由同一 `sourceName` 的连续样本组成一个睡眠会话；间隔超过 4 小时才开始新会话。**睡眠归属日 = 该会话最早样本开始时刻所在的本地日期**，不是醒来日，也不是每个分段各自的日期。静息心率、HRV、活动分钟和步数使用样本开始时刻的本地日期。同一天的睡眠指标统一选择一个来源（优先取贡献睡眠样本最多的 `sourceName`），不会把另一来源的深睡、REM 或浅睡拼到同一个夜晚；其他非睡眠指标按“日期 + 指标”选择贡献样本最多的来源，不把不同设备的值相加。`--source-name` 可以在导入前限定一个来源。Apple 的 `sourceName` 作为来源，设备属性中的名称作为设备，时区存 `startDate` 的 UTC 偏移（例如 `+08:00`），并保留该指标贡献样本的最早/最晚时间。心率、HRV、活动分钟和步数的 Apple 记录若单位或数值范围不符合预期，会抛出错误而不会导入成标准值。睡眠区间有重叠时先取区间并集再计时，避免总睡眠重复相加。
+
+Apple Health 导出没有通用的全天佩戴时长字段，所以该来源的 `wear_minutes` 保持缺失，不会用睡眠时长或步数时长代替。CSV 有 `wear_minutes` 时才记录它。
+
+`/api/qibu/chat` 的 `records` 回答会显示来源、设备、时区、最后同步时间和原始记录时间；响应还带有结构化的 `data_source` 字段。没有静息心率或 HRV 的日期会回答“这个日期范围没有相关记录……不能当作 0”。当前这些新指标已经进入存储和栖步记录查询，但还没有接入 DS 沙箱联合分析或 DE 的外部证据推理。
+
 ## DS 沙箱联合分析
 
 启用后可以问「过去 30 天，步数高的日子当晚的深睡时长更长吗？」。DS 先生成分析计划，再生成 Python 并在本机沙箱进程中执行。运行错误和独立复算发现的统计差异会反馈给模型修正。执行结果通过复算后，模型还可以复核日期对齐和分组规则。代码生成最多尝试五次。`--trace` 的 `sandbox_analyses` 显示分析计划、每次代码与反馈、最终核实结果。 [论文补充材料 C.2](https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11161-8/MediaObjects/41586_2026_11161_MOESM1_ESM.pdf#page=22) · [作者开源实现](https://github.com/Google-Health/consumer-health-research/blob/3e9d1e4877a54cf81ce8ef34085006952dd19601/personal_health_agent/pha/agents/data_science_agent.py#L466)

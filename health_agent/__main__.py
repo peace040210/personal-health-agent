@@ -96,6 +96,12 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     import_parser = commands.add_parser("import", help="导入日记录 CSV 或 Google PHA summary.csv")
     import_parser.add_argument("file", type=Path)
+    import_parser.add_argument("--source", help="数据来源标签，默认使用文件名")
+    import_parser.add_argument("--device", help="设备标签，例如 Apple Watch")
+    import_parser.add_argument("--timezone", default="Asia/Shanghai", help="记录使用的时区标签")
+    apple_parser = commands.add_parser("import-apple-health", help="导入 Apple Health 的 export.xml 或 export.zip")
+    apple_parser.add_argument("file", type=Path)
+    apple_parser.add_argument("--source-name", help="只导入 sourceName 等于该值的记录")
     kb_parser = commands.add_parser("kb-import", help="把 JSONL 证据资料导入本地知识库")
     kb_parser.add_argument("file", type=Path)
     kb_parser.add_argument("--embed-model", help="用本机 Ollama embedding 模型建立向量索引，可选")
@@ -230,8 +236,13 @@ def main() -> int:
             return 0
         with closing(Store(options.db)) as store:
             if options.command == "import":
-                result = HealthTools(store).call("import_daily_records", {"path": str(options.file)})
-                print(f"已导入 {result['days']} 天记录。")
+                days = store.import_csv(options.file, source=options.source, device=options.device,
+                                        timezone=options.timezone)
+                print(f"已导入 {days} 天记录。")
+                return 0
+            if options.command == "import-apple-health":
+                result = store.import_apple_health(options.file, source_name=options.source_name)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             agent = Orchestrator(store, model, **backends)
             if options.message is not None:

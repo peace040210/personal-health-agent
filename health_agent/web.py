@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -54,6 +55,7 @@ class WebConfig:
     skills: SkillRegistry | None = None
     qibu_dir: Path | None = None
     qibu_home: bool = False
+    qibu_seed_db: Path | None = None
     qibu_today: date | None = None
     evidence_kb: Path | None = None
     reranker: Reranker | None = None
@@ -114,11 +116,34 @@ class DemoRuntime:
         self.directory = directory
         self.seed = directory / "seed.sqlite3"
         examples = config.project / "examples"
-        with closing(Store(self.seed)) as store:
-            self.days = store.import_csv(examples / "google_pha" / "summary.csv")
-            self.as_of = store.last_observation(Metric.SLEEP, date.max)
+        if config.qibu_seed_db is not None:
+            seed = Path(config.qibu_seed_db)
+            if not seed.is_file():
+                raise ValueError(f"找不到栖步数据文件：{seed}")
+            with closing(sqlite3.connect(seed)) as source, closing(sqlite3.connect(self.seed)) as target:
+                source.backup(target)
+            self.seed.chmod(0o600)
+            with closing(Store(self.seed)) as store:
+                self.days = store.db.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT day FROM daily UNION SELECT day FROM wearable_metrics
+                    )
+                """).fetchone()[0]
+                last = store.db.execute("""
+                    SELECT MAX(day) FROM (
+                        SELECT day FROM daily UNION ALL SELECT day FROM wearable_metrics
+                    )
+                """).fetchone()[0]
+                self.as_of = date.fromisoformat(last) if last else None
+        else:
+            with closing(Store(self.seed)) as store:
+                self.days = store.import_csv(
+                    examples / "google_pha" / "summary.csv",
+                    source="Google PHA 合成样例", device="合成数据", timezone="Asia/Shanghai",
+                )
+                self.as_of = store.last_observation(Metric.SLEEP, date.max)
         if self.as_of is None:
-            raise ValueError("公开演示数据里没有睡眠记录。")
+            raise ValueError("数据里没有可用于相对日期的睡眠或可穿戴记录。")
         self.sessions: dict[UUID, Lock] = {}
         self.qibu_sessions: WeakValueDictionary[UUID, Lock] = WeakValueDictionary()
         self.sessions_lock = Lock()
@@ -223,7 +248,8 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     def overview():
         demo = app.state.demo
         return {
-            "dataset": {"days": demo.days, "as_of": demo.as_of, "synthetic": True},
+            "dataset": {"days": demo.days, "as_of": demo.as_of,
+                        "synthetic": config.qibu_seed_db is None},
             "capabilities": {"joint_live": config.model is not None and PythonSandbox().available,
                              "model": config.model is not None, "online_evidence": config.online_evidence},
             "replay": demo.replay,
@@ -393,6 +419,8 @@ def main() -> None:
     parser.add_argument("--skill-root", type=Path)
     parser.add_argument("--de-version", default="v1")
     parser.add_argument("--qibu-data-dir", type=Path, help="为栖步保存会话与行动的本地目录")
+    parser.add_argument("--qibu-seed-db", type=Path,
+                        help="用已经导入数据的 SQLite 文件作为栖步会话的数据种子")
     parser.add_argument("--qibu-home", action="store_true", help="根路径打开栖步用户端")
     options = parser.parse_args()
     model = Ollama(options.model) if options.model else None
@@ -401,6 +429,7 @@ def main() -> None:
     skills = SkillRegistry(options.skill_root, {"DE": options.de_version})
     config = WebConfig(model=model, tool_model=model, online_evidence=options.online_evidence, skills=skills,
                        qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home,
+                       qibu_seed_db=options.qibu_seed_db,
                        evidence_kb=options.evidence_kb,
                        reranker=LocalReranker(options.reranker) if options.reranker else None,
                        rag_trace_file=options.rag_trace_file)
