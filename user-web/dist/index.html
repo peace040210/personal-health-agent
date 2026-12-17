@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f7f9f5">
   <title>栖步 · 日常健康助手</title>
   <link rel="canonical" href="https://qibu-health-assistant.rollingdot8.chatgpt.site/">
-  <link rel="stylesheet" href="./styles.css?v=7">
-  <script type="module" src="./app.js?v=10"></script>
+  <link rel="stylesheet" href="./styles.css?v=9">
+  <script type="module" src="./app.js?v=12"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -104,6 +104,16 @@
                 <summary>学习记录<span id="learning-badge"></span></summary>
                 <p class="fine-print">规则保存在本机，仅对本浏览器生效。启用在线检索后，查不到直接证据时可能多查一次 PubMed。暂停后保留已学规则，不会改动你的行动目标。</p>
                 <div id="learning-content" hidden>
+                  <div id="deepseek-setting" hidden>
+                    <label id="deepseek-choice"><input id="deepseek-opt-in" type="checkbox" disabled autocomplete="off"
+                      aria-describedby="deepseek-help deepseek-state">允许 DeepSeek 分析失败原因</label>
+                    <div id="deepseek-help" class="fine-print">
+                      <p>勾选后，仅向 DeepSeek 发送遮盖了日期和数值的只读问法、指标名、操作、失败类型、纠正后的目标参数类型，以及脱敏的原技能描述和触发模板。启用在线取证时，也会发送检索类型、公开结果条数和通用检索词。</p>
+                      <p>不会发送健康记录、原回答、纠正句原文或会话标识。请避免输入隐私信息。可随时取消勾选。</p>
+                      <p>模型生成的技能（Skill）通过本机核验后才能生效，只能在限定范围内查询、统计和补查文献，没有写入权限。</p>
+                    </div>
+                    <p class="fine-print" id="deepseek-state"></p>
+                  </div>
                   <div id="learning-record"></div>
                   <div class="learning-actions">
                     <button id="learning-toggle" type="button" class="button secondary"></button>

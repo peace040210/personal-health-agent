@@ -41,6 +41,14 @@ class QibuMemory:
                     signature TEXT NOT NULL, value TEXT NOT NULL, label TEXT NOT NULL,
                     PRIMARY KEY (owner, version), UNIQUE (owner, kind, signature)
                 );
+                CREATE TABLE IF NOT EXISTS ai_learning (
+                    owner TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS ai_trial (
+                    id INTEGER PRIMARY KEY, owner TEXT NOT NULL, signature TEXT NOT NULL,
+                    status TEXT NOT NULL, reason TEXT NOT NULL, program TEXT
+                );
+                CREATE INDEX IF NOT EXISTS ai_recent ON ai_trial(owner, id);
                 CREATE TABLE IF NOT EXISTS learning_event (
                     id INTEGER PRIMARY KEY, owner TEXT NOT NULL, summary TEXT NOT NULL, at TEXT NOT NULL
                 );

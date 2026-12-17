@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, replace
 
-from .evidence import EvidenceResearch, EvidenceScope, Finding, Search, _OUTCOME, _STEP, _TIME, _fit, _searches
+from .evidence import EvidenceResearch, EvidenceScope, Finding, Search, _OUTCOME, _fit, _searches, _supported_quote
 from .evidence_sources import EvidenceDocument, EvidenceSources, SourceUnavailable
 from .skill_evolution import evaluate_de, evaluate_golden
 from .skill_policy import EvidenceSkillPolicy
@@ -20,11 +20,6 @@ class ProbeResult:
 
 Batch = tuple[Search, tuple[EvidenceDocument, ...]]
 _PUBMED = re.compile(r"https://pubmed\.ncbi\.nlm\.nih\.gov/[1-9][0-9]*/?")
-_LONG = re.compile(r"\blong[ -]term\b|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
-                   r"[ -](?:week|month|year)s?\b", re.I)
-_STAGE = re.compile(r"\b(?:deep|light|slow[ -]wave|N[123]|REM|non[ -]?REM)\s+sleep duration\b", re.I)
-_MISSING = re.compile(r"\b(?:not|never|without|no)\s+(?:the\s+)?"
-                      r"(?:same[ -]night|measur\w*|assess\w*|record\w*|pair\w*|match\w*|align\w*)\b", re.I)
 
 
 def _valid_batch(docs):
@@ -63,11 +58,7 @@ def _replay(registry, scope, replay, route):
                 or len(quote.split()) > 25 or len(quote) > 300):
             raise ValueError("Unverified citation")
         if finding.fit == "direct":
-            # Require all three cues in the quoted passage itself. A title or
-            # another sentence cannot supply an omitted metric or time window.
-            outcome_text = _STAGE.sub("", quote) if scope.outcome == "sleep_hours" else quote
-            if (_LONG.search(doc.search_text) or _MISSING.search(quote) or not _STEP.search(quote)
-                    or not _OUTCOME[scope.outcome].search(outcome_text) or not _TIME.search(quote)):
+            if not _supported_quote(scope, doc, quote):
                 raise ValueError("Unsupported direct citation")
             direct[doc.url] = finding
     return direct

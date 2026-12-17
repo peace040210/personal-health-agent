@@ -66,6 +66,7 @@ class WebConfig:
     reranker: Reranker | None = None
     rag_trace_file: Path | None = None
     intent_model: IntentModel | None = None
+    skill_model: WorkflowModel | None = None
 
 
 class ChatRequest(BaseModel):
@@ -88,8 +89,15 @@ class QibuChatRequest(ChatRequest):
 class LearningRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     session_id: UUID
-    operation: Literal["pause", "resume", "rollback"]
+    operation: Literal["pause", "resume", "rollback", "enable_ai", "disable_ai"]
     version: int = Field(ge=0, strict=True)
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: UUID
+    turn_id: UUID
+    correction: str = Field(min_length=1, max_length=160)
 
 
 class RepairRequest(BaseModel):
@@ -409,7 +417,7 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     def qibu_learning(session_id: UUID, request: Request):
         runtime, owner = owned(request, session_id, create=False)
         with runtime.session_store(session_id, qibu=True) as store, store.db:
-            ledger = SkillLedger(store.db, runtime.memory, owner)
+            ledger = SkillLedger(store.db, runtime.memory, owner, config.skill_model)
             store.db.execute("BEGIN")
             return ledger.status()
 
@@ -417,9 +425,21 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     def qibu_learning_change(body: LearningRequest, request: Request):
         runtime, owner = owned(request, body.session_id, create=False)
         with runtime.session_store(body.session_id, qibu=True) as store:
-            ledger = SkillLedger(store.db, runtime.memory, owner)
+            ledger = SkillLedger(store.db, runtime.memory, owner, config.skill_model)
             try:
                 return ledger.change(body.operation, body.version)
+            except LearningConflict as error:
+                raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/qibu/feedback")
+    def qibu_feedback(body: FeedbackRequest, request: Request):
+        runtime, owner = owned(request, body.session_id, create=False)
+        with runtime.session_store(body.session_id, qibu=True) as store:
+            QibuTools(store)
+            ledger = SkillLedger(store.db, runtime.memory, owner, config.skill_model)
+            learning = LiveSkills(ledger, runtime.skills, MeasurementReader(store), runtime.as_of)
+            try:
+                return learning.feedback(str(body.turn_id), body.correction.strip(), jsonable_encoder)
             except LearningConflict as error:
                 raise HTTPException(409, str(error)) from error
 
@@ -428,7 +448,7 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
         runtime, owner = owned(request, body.session_id, create=False)
         with runtime.session_store(body.session_id, qibu=True) as store:
             QibuTools(store)
-            ledger = SkillLedger(store.db, runtime.memory, owner)
+            ledger = SkillLedger(store.db, runtime.memory, owner, config.skill_model)
             learning = LiveSkills(ledger, runtime.skills, MeasurementReader(store), runtime.as_of)
             try:
                 return learning.repair(str(body.turn_id), body.metric, jsonable_encoder)
@@ -450,10 +470,11 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                 result = tools.reply_state(previous, day, runtime.memory.draft_status(owner))
                 return {**result, "pending_draft_id": tools.current_draft_id(day)}
             remembered = runtime.memory.get(owner)
-            ledger = SkillLedger(store.db, runtime.memory, owner)
+            ledger = SkillLedger(store.db, runtime.memory, owner, config.skill_model)
             learning = LiveSkills(ledger, runtime.skills, MeasurementReader(store), runtime.as_of)
             evidence = runtime.research(channel="qibu", request_id=turn_id)
             if config.online_evidence:
+                learning.install(evidence)
                 evidence.observe_joint = lambda trace: learning.examine(trace, evidence.sources)
             agent = QibuAgent(tools, runtime.core(store, evidence, learning.skills), evidence, learning.skills,
                               (remembered or {}).get("minutes"), learning=learning)
@@ -462,12 +483,14 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                 draft = runtime.memory.propose(owner, body.session_id, reply.decision.minutes)
                 reply = replace(reply, memory_draft=draft)
             result = jsonable_encoder(reply)
+            learning.observe(body.message, reply, result, turn_id)
             try:
                 with ledger.write() if learning.failure or learning.rule else store.db:
                     learning.save(turn_id, result)
                     tools.record(body.message, result, turn_id)
             except LearningConflict as error:
                 result.pop("repair", None)
+                result.pop("feedback", None)
                 result["learning_note"] = str(error)
                 tools.record(body.message, result, turn_id)
             runtime.memory.touch(owner, body.session_id, body.message)
@@ -549,6 +572,9 @@ def main() -> None:
     model_options = parser.add_mutually_exclusive_group()
     model_options.add_argument("--model", help="Ollama 模型名")
     model_options.add_argument("--deepseek-env", type=Path, help="本地 DeepSeek 配置文件")
+    skill_options = parser.add_mutually_exclusive_group()
+    skill_options.add_argument("--skill-deepseek-env", type=Path, help="仅供栖步学习的 DeepSeek 配置文件")
+    skill_options.add_argument("--skill-deepseek-prompt", action="store_true", help="在终端安全输入本次的学习密钥")
     intent_options = parser.add_mutually_exclusive_group()
     intent_options.add_argument("--intent-base", type=Path, help="本机 MLX 意图识别基座目录")
     intent_options.add_argument("--no-intent-model", action="store_true", help="禁用本机五类意图模型")
@@ -568,11 +594,14 @@ def main() -> None:
                         help="用已经导入数据的 SQLite 文件作为栖步会话的数据种子")
     parser.add_argument("--qibu-home", action="store_true", help="根路径打开栖步用户端")
     options = parser.parse_args()
+    skill_model = (DeepSeekWorkflow.prompt() if options.skill_deepseek_prompt else
+                   DeepSeekWorkflow(options.skill_deepseek_env) if options.skill_deepseek_env else None)
     model = Ollama(options.model) if options.model else None
     if options.deepseek_env:
         model = DeepSeekWorkflow(options.deepseek_env)
     skills = SkillRegistry(options.skill_root, {"DE": options.de_version})
     config = WebConfig(model=model, tool_model=model, online_evidence=options.online_evidence, skills=skills,
+                       skill_model=skill_model,
                        intent_model=_web_intent(options, parser),
                        evolution_root=options.evolution_root, evidence_archive=options.evidence_archive,
                        qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home,
