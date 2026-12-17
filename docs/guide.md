@@ -98,6 +98,8 @@ python3 -m health_agent --deepseek-env "$MODEL_ENV" --skills --ds-sandbox \
 
 ## DE Skill 离线自进化
 
+[公开论文迁移评测](../experiments/skill_benchmark/README.md)按文章分离开发、验证、测试数据，记录每项候选策略修复和新增的错例。原有合成回放继续用于核对检索顺序、引用和工具边界。
+
 用 12 个合成检索场景的 60 条提问做回放，同一场景的 5 条表达留在同一切分。开发集、验证集和留出集分别是 30、15、15 条。模型根据开发集的失败轨迹和既有经验提出候选，程序生成独立版本，使用相同返回资料复测。最终候选还需通过黄金回归与留出集检查。通过全部门禁才暂存版本并把经验写入 `experience/`，后续运行会读取这些经验。命令用已有模型提出候选，评测使用固定的检索服务回放。
 
 当前可变更的是 DE 联合证据检索的两轮查询策略和对应 Skill 说明。两轮预算、结果匹配、逐字引文校验、工具权限和评测数据由程序控制。评分覆盖证据匹配、引用和因果边界。回放结果用于验证策略行为，真实检索的成效需另行测量。流程借鉴了 Harness² 的轨迹反馈和经验复用。 [Harness²](https://arxiv.org/html/2610.14224v1#S2)
@@ -169,6 +171,8 @@ Apple Health 导出没有通用的全天佩戴时长字段，所以该来源的 
 
 ## DS 沙箱联合分析
 
+[统计校验实验](../experiments/validation_benchmark/README.md)提供两种复现方法。用错误结果定位复算逻辑的盲区，或在 macOS 沙箱实际运行日期错配代码并验证修复反馈。
+
 启用后可以问「过去 30 天，步数高的日子当晚的深睡时长更长吗？」。DS 先生成分析计划，再生成 Python 并在本机沙箱进程中执行。运行错误和独立复算发现的统计差异会反馈给模型修正。执行结果通过复算后，模型还可以复核日期对齐和分组规则。代码生成最多尝试五次。`--trace` 的 `sandbox_analyses` 显示分析计划、每次代码与反馈、最终核实结果。 [论文补充材料 C.2](https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11161-8/MediaObjects/41586_2026_11161_MOESM1_ESM.pdf#page=22) · [作者开源实现](https://github.com/Google-Health/consumer-health-research/blob/3e9d1e4877a54cf81ce8ef34085006952dd19601/personal_health_agent/pha/agents/data_science_agent.py#L466)
 
 使用官方合成数据运行整条链路。`MODEL_ENV` 指向上文配置的网关凭证文件。`--ds-sandbox` 也可使用 `--model` 指定的本机 Ollama 模型。
@@ -237,6 +241,8 @@ python -m health_agent.rag_eval --embedding bge-m3 --embedding qwen3-embedding:0
 ```
 
 可以直接问「睡眠效率怎么算」「WASO 是什么意思」或「卧室温度如何影响睡眠」。个人记录仍按日记录计算。打开 `--online-evidence` 后，资料不足、明确需要近期文献或涉及个人联合分析的请求可补查在线来源。离线评测使用合成中文问题和人工标注的目标片段，记录召回、排序、引用命中、无证据题误答和本地检索延迟。
+
+[公开检索评测](../experiments/retrieval_benchmark/README.md)另用 1,000 道中文问题和 323 道英文问题测试本地知识库。它记录候选是否召回标注文档、正确文档的排序和逐题变化，检索成绩与上面的合成引用评测分开报告。
 
 ## 多轮教练与全局反思
 
