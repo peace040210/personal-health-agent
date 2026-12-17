@@ -9,6 +9,8 @@ import sqlite3
 from contextlib import closing
 from statistics import mean
 
+from health_agent.knowledge import _tokens
+
 from . import dataset, medical
 from .rank import read_jsonl
 
@@ -69,15 +71,36 @@ def evaluate(predictions, qrels, modes, passage_ids):
     return rows
 
 
+def lexical_misses(queries, judgments, pools, indexed_terms):
+    """Diagnose missing positives for the single-label Chinese collection."""
+    no_match = below_cutoff = 0
+    for qid, labels in judgments.items():
+        target, = labels
+        if target in pools[qid]:
+            continue
+        # Mirror KnowledgeBase.search's 64 unique token limit for the OR expression.
+        terms = list(dict.fromkeys(_tokens(queries[qid])))[:64]
+        if set(terms).intersection(indexed_terms[target]):
+            below_cutoff += 1
+        else:
+            no_match += 1
+    return dict(no_shared_token=no_match, outside_pool_with_shared_token=below_cutoff)
+
+
 def report(directory, task, *, baseline=False):
     inputs = medical if task == "medical" else dataset
-    _, qrels = inputs.unpack(directory)
+    queries, qrels = inputs.unpack(directory)
     modes = ["bm25", "reranked"] if task == "medical" else ["bm25", "hybrid", "reranked"]
     if baseline:
         modes = ["bm25"]
     predictions = read_jsonl(directory / ("bm25.jsonl" if baseline else "ranks.jsonl"))
     with closing(sqlite3.connect((directory / "bm25.db").resolve().as_uri() + "?mode=ro", uri=True)) as db:
         passage_ids = {r[0] for r in db.execute("SELECT passage_key FROM kb_passages")}
+        if task == "medical":
+            targets = {doc for labels in qrels.values() for doc in labels}
+            indexed_terms = {doc: terms.split() for doc, terms in db.execute(
+                "SELECT p.passage_key, t.tokens FROM kb_passages p JOIN kb_terms t ON p.id=t.rowid"
+            ) if doc in targets}
     rows = evaluate(predictions, qrels, modes, passage_ids)
     results = dict(queries=len(qrels), passages=len(passage_ids), documents=len(document_order(passage_ids)),
                    judgments=sum(map(len, qrels.values())), scores={}, paired={})
@@ -97,6 +120,8 @@ def report(directory, task, *, baseline=False):
         "empty": sum(not pool for pool in pools.values()),
         "with_positive": sum(bool(qrels[q].keys() & set(document_order(pool))) for q, pool in pools.items()),
     }
+    if task == "medical":
+        results["pool"]["misses"] = lexical_misses(queries, qrels, pools, indexed_terms)
     prefix = "baseline" if baseline else "report"
     data = json.dumps(results, indent=2, ensure_ascii=False)
     (directory / f"{prefix}.json").write_text(data + "\n", encoding="utf-8")

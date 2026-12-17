@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from experiments.retrieval_benchmark.dataset import CachedEmbeddings, unpack
 from experiments.retrieval_benchmark.rank import medical
-from experiments.retrieval_benchmark.report import compare, evaluate, metrics
+from experiments.retrieval_benchmark.report import compare, evaluate, lexical_misses, metrics
 from health_agent.knowledge import KnowledgeBase
 
 
@@ -41,6 +41,13 @@ class PublicRetrievalTests(unittest.TestCase):
                 evaluate(rows, qrels, ["bm25", "reranked"], {"a", "b"})
         with self.assertRaisesRegex(ValueError, "absent"):
             evaluate([row, second], qrels, ["bm25"], {"a"})
+
+    def test_lexical_misses_respect_unique_tokens_and_cutoff(self):
+        queries = {"1": "睡眠", "2": " ".join(str(i) for i in range(65)), "3": "深睡"}
+        labels = {"1": {"a": 1}, "2": {"b": 1}, "3": {"c": 1}}
+        pools = {"1": ["x"], "2": [], "3": ["c"]}
+        result = lexical_misses(queries, labels, pools, {"a": ["睡眠"], "b": ["64"]})
+        self.assertEqual(result, {"no_shared_token": 1, "outside_pool_with_shared_token": 1})
 
     def test_paired_changes_preserve_regressions(self):
         hit, miss = metrics(["a"], {"a": 1}), metrics([], {"a": 1})
