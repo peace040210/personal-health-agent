@@ -86,11 +86,12 @@ class Orchestrator:
         self.skills = skills
 
     def run(self, message: str, session: str, today: date, *,
+            prepared_route: Route | None = None,
             on_progress: Callable[[RunProgress], None] | None = None) -> Turn:
         if not message.strip():
             raise ValueError("请输入一个问题。")
         context = self.store.context(session)
-        route = self.router.plan(message.strip(), context, today)
+        route = prepared_route or self.router.plan(message.strip(), context, today)
         if self.coaching is not None:
             route = coaching_route(route, message, context)
         skills = self.skills.start() if self.skills else None

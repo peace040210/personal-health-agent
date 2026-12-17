@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import date, timedelta
 from functools import lru_cache
@@ -24,19 +25,20 @@ INTENT_CHOICES = ("analyze", "explain", "plan", "review_goal", "unknown")
 _SENTENCES = re.compile(r"[。！？!?；;\n]+")
 _SPLIT = re.compile(r"[，,]+|(?=顺便|另外|同时|但是|但(?=先|不要|不需要|只)|只(?:看|查|分析|比较)|再(?:看|查|比较|复盘|解释|制定))")
 _METRICS = {
-    Metric.SLEEP: re.compile(r"睡眠|睡觉|睡得|睡了|睡多久|睡多长|几点睡|深睡"),
+    Metric.SLEEP: re.compile(r"睡眠|睡觉|睡得|睡了|睡多久|睡多长|睡多少|睡几|几点睡|深睡"),
     Metric.STEPS: re.compile(r"步数|走路|走了|走得|走多少|步行|\d\s*(?:万)?步"),
 }
 _SIGNALS = {
     Intent.SET_GOAL: re.compile(r"(?:设成|设为|改成|改为|定为|调整为|设置|设定)(?:我的)?(?:睡眠|步数)?(?:目标)?"),
-    Intent.REVIEW: re.compile(r"复盘|达标|达成|进度|目标完成"),
+    Intent.REVIEW: re.compile(r"复盘|达标|达成|进度|目标完成|(?:原定|原先|之前定的|已登记的)(?:目标|标准|门槛).{0,8}(?:差|完成|超过|达到)"),
     Intent.PLAN: re.compile(r"建议|推荐|计划|改善|怎么调整|制定|定个|目标"),
     Intent.EXPLAIN: re.compile(r"解释|解读|为什么|是什么意思|什么意思|怎么算|如何理解|什么是"),
     Intent.ANALYZE: re.compile(r"查|看|分析|比较|对比|趋势|走势|平均|总步数|怎么样|变化|差多少|多久|多少|数据|记录"),
 }
-_NEGATION = re.compile(r"不用|无需|不需要|不想|不要|不必|别|暂不|先不|不(?:看|查|比较|复盘|分析|解释|改|设置|制定)")
+_NEGATION = re.compile(r"不用|无需|不需要|不想|不要|不必|(?<![区差分特])别|暂不|先不|不(?:看|查|比较|复盘|分析|解释|改|设置|制定)")
 _CONDITION = re.compile(r"如果|假如|要是|除非|^(?:若|等到|等我)|(?:以后|稍后|之后|明天|下次)再")
 _BACKGROUND = re.compile(r"之前|上次|刚才|已经")
+_TOPIC_ONLY = re.compile(r"(?:我)?(?:想|打算)?(?:和你|跟你)?(?:说说?|聊聊?|谈谈?)(?:一下)?(?:我的)?(?:睡眠|步数)(?:的事|这个话题)?[吧呢]?")
 _DATA_PREFACE = re.compile(r"^(?:根据|结合|基于|参考|用).*(?:记录|数据)$")
 _CONTINUE = re.compile(r"^(?:那|就|看看?|查查?|选)?\s*(睡眠(?:时长)?|步数)[吧呢。！! ]*$")
 _PROMPT = re.compile(r"问|想|请|帮我|看看|查查|复盘|怎么|呢|多少|为什么")
@@ -46,7 +48,7 @@ _UNSUPPORTED = re.compile(r"(?:入睡|起床)时间|几点(?:睡|起)|深睡|深
 _PAIR_PROBE = re.compile(r"关联|相关|关系|高步数|低步数|步数高|步数多|步数目标|步数达标|走得[多少]|当晚|同晚|那一晚|记录日")
 _PAIR_SPLIT = re.compile(r"[，,]?\s*(?=顺便|另外|同时|然后|接着|再(?:解释|制定|给|查|复盘))|[，,]\s*(?=不用|不要|别|先别)")
 _JOINT_COACH = re.compile(r"(?:给|提出|制定|有什么)[^，,]{0,12}(?:建议|计划)|怎么安排|怎么做")
-_WINDOW = re.compile(r"最近(?:两|二|2)周|上上周|上周|本周|这周|这(?:两|二|2)周|(?:最近|过去|近)\s*(\d+|[一二两三四五六七八九十]+)\s*天|昨天|昨晚|今天")
+_WINDOW = re.compile(r"最近(?:两|二|2)周|上上周|上周|本周|这周|这(?:两|二|2)周|(?:过去|最近)一周|上个月|(?:最近|过去|近)\s*(\d+|[一二两三四五六七八九十]+)\s*天|昨天|昨晚|今天")
 _EXAMPLES = {
     Intent.ANALYZE: ("我上周平均睡了多久", "比较这周和上周的步数", "最近七天的睡眠趋势"),
     Intent.EXPLAIN: ("睡眠平均值怎么算", "为什么少几天记录会影响结论", "这个结果怎么理解"),
@@ -128,6 +130,11 @@ def _windows(text: str, today: date) -> tuple[Window, ...]:
             windows.append(Window(monday - timedelta(days=7), monday - timedelta(days=1)))
         elif token in {"本周", "这周"}:
             windows.append(Window(monday, today))
+        elif token in {"过去一周", "最近一周"}:
+            windows.append(Window(today - timedelta(days=6), today))
+        elif token == "上个月":
+            end = today.replace(day=1) - timedelta(days=1)
+            windows.append(Window(end.replace(day=1), end))
         elif token.startswith("最近"):
             if re.search(r"比较|对比", text):
                 windows.append(Window(today - timedelta(days=13), today - timedelta(days=7)))
@@ -178,6 +185,7 @@ class Router:
         last_windows: tuple[Window, ...] = ()
         last_explicit_window = False
         tasks = []
+        model_choices = []
         candidates = [intent for intent, _ in _retrieve(message)]
         conditional = False
         previous_sentence = None
@@ -201,6 +209,9 @@ class Router:
                 clarification = "目前可以帮你分析睡眠时长、步数和相应目标。"
                 continue
             measured = _metrics(clause)
+            if _TOPIC_ONLY.fullmatch(clause):
+                clarification = "你想查记录、了解指标含义，还是讨论下一步？"
+                continue
             paired = _is_paired(clause)
             public_question = self.evidence and asks_public_evidence(clause)
             personal = bool(_WINDOW.search(clause) or re.search(r"我的|结合.*记录|根据.*记录|这些记录", clause))
@@ -263,12 +274,19 @@ class Router:
                 hits[Intent.ANALYZE] = _WINDOW.search(clause)
             if not hits and not conditional and not _NEGATION.search(clause) and metrics and self.model:
                 examples = _retrieve(clause)
-                decision = self.model.choose(
-                    INTENT_SYSTEM,
-                    {"text": clause, "recent": context.recent, "examples": examples},
-                    INTENT_CHOICES,
-                )
-                if decision and decision != "unknown":
+                try:
+                    decision = self.model.choose(
+                        INTENT_SYSTEM,
+                        {"text": clause, "recent": context.recent, "examples": examples},
+                        INTENT_CHOICES,
+                    )
+                except (RuntimeError, OSError, ValueError):
+                    logging.getLogger(__name__).warning("意图模型推理失败，本轮请求澄清。")
+                    decision = None
+                if decision not in INTENT_CHOICES:
+                    decision = "unknown"
+                model_choices.append(decision)
+                if decision != "unknown":
                     hits[Intent(decision)] = None
             if not hits:
                 if _PROMPT.search(clause):
@@ -336,4 +354,4 @@ class Router:
         candidates = list(dict.fromkeys([*(task.intent for task in tasks), *candidates]))
         if not clarification and not any(task.status is Status.ACTIVE for task in tasks):
             clarification = "本轮无需执行已否定或延期的任务。" if tasks else "你想查睡眠时长、步数，还是复盘一个现有目标？"
-        return Route(tuple(tasks), tuple(candidates), clarification, pending, unsupported_journeys)
+        return Route(tuple(tasks), tuple(candidates), clarification, pending, unsupported_journeys, tuple(model_choices))

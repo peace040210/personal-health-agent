@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 
 from .domain import CoachMemory, Context, Intent, Metric, Route, Status, Task
 from .model import WorkflowModel
+from .router import _TOPIC_ONLY
 from .skills import ActiveSkill, skill_prompt
 
 
@@ -41,6 +42,8 @@ def coaching_route(route: Route, message: str, context: Context) -> Route:
     if any(task.status is Status.DEFERRED or task.status is Status.NEGATED and task.intent is Intent.PLAN for task in route.tasks):
         return route
     text = message.strip()
+    if _TOPIC_ONLY.fullmatch(text.rstrip("。！!？? ")):
+        return route
     metric = _metric(text)
     latest = next((memory for memory in context.coaching if memory.metric == metric), None) if metric else None
     latest = latest or (context.coaching[0] if context.coaching and not metric else None)
@@ -60,6 +63,8 @@ def coaching_route(route: Route, message: str, context: Context) -> Route:
     if continuation:
         metric = latest.metric
     else:
+        if route.model_choices == ("unknown",):
+            return route
         opening = re.split(r"[。？！？，,；;]", text, maxsplit=1)[0]
         if not (metric and _NEW_PLAN.search(opening) and not _NEGATIVE.search(opening)):
             return route

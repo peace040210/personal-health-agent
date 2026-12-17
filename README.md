@@ -19,6 +19,8 @@ python -m health_agent.web --qibu-home --qibu-data-dir .qibu-data
 
 打开 [栖步用户端](http://127.0.0.1:8765/qibu/#chat)，依次问「昨晚睡了多久」「那深睡呢」，也可以问「昨晚静息心率」「昨晚 HRV」「昨晚活动分钟」或「昨晚睡眠分期」。查询以样例日期 2024-12-15 为基准，追问会沿用上一轮的日期。回答会显示来源、设备、时区和最后同步时间。也可以说「今天午休十分钟」，确认后在「我的计划」查看。刷新可恢复同一浏览器的会话。CSV 新增列、Apple Health 导出导入、缺失与睡眠归属日的口径见[开发指南](docs/guide.md)。
 
+在 Apple Silicon 上，Web 启动命令可自动加载本机的 Qwen3-4B 意图模型和 LoRA。先说「上周的步数」，再问「那合计呢」，可以检查模型如何利用前文。打开 [运行状态](http://127.0.0.1:8765/api/demo) 查看 `capabilities.intent_model`。没有本地权重时仍可运行规则版。模型路径、PHIA 中文例句许可、关闭方法和评测见[意图识别实验](experiments/intent_experiment/README.md#网页接入)。
+
 开发工作台展示 Agent 分派、工具调用和评测轨迹。安装 Node.js 22 后执行 `npm --prefix web ci` 和 `npm --prefix web run build`，然后去掉 `--qibu-home` 重启服务并打开 [开发工作台](http://127.0.0.1:8765/)。工作台默认提供联合分析和 Skill 评测回放。
 
 配置语言模型时，使用 `--model` 连接本机 Ollama，或复制 [.env.example](.env.example) 并用 `--deepseek-env .env` 连接并行智算云。此时用户问题和相关对话状态会发往所选模型端点。在线取证通过 `--online-evidence` 开启，外部来源使用当前进程的环境变量。生成代码的实时沙箱执行依赖 macOS 的 `sandbox-exec`。

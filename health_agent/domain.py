@@ -80,6 +80,7 @@ class Route:
     clarification: str | None = None
     pending_message: str | None = None
     unsupported_journeys: tuple[Journey, ...] = ()
+    model_choices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

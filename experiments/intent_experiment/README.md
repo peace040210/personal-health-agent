@@ -2,6 +2,43 @@
 
 这个实验测的是睡眠和步数助手的本地意图路由。路由先拆分本轮请求，判定指标、时间范围、否定与延后状态。规则没有命中而且已经确定指标时，模型从 `analyze`、`explain`、`plan`、`review_goal` 和 `unknown` 中选一个。写目标由本地规则解析数值、单位和状态。DeepSeek 在任务确认后选择 Agent 协作路径，再改写各 Agent 的子问题。
 
+## 网页接入
+
+Apple Silicon 环境可用 `python -m pip install ".[web,intent]"` 安装依赖。运行 `python -m health_agent.web --qibu-home` 时，如果下表前两项都在指定位置，服务会在启动时加载一次意图模型。其他平台和无权重的检出目录默认沿用原来的网页逻辑。可以加 `--no-intent-model` 关闭自动加载。
+
+| 文件 | 相对项目根目录的默认位置 |
+| --- | --- |
+| [Qwen3-4B-Instruct-2507 的 MLX 4 位权重](https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-4bit)及分词器 | `.venv/models/Qwen3-4B-Instruct-2507-4bit/` |
+| 云端训练的 PEFT 适配器，含 `adapter_model.safetensors` 和 `adapter_config.json` | `experiments/intent_experiment/artifacts_cloud_4b/adapter/` |
+| 选用的 PHIA 中文参考例句，限非商业用途 | `experiments/intent_experiment/phia_zh/extra.jsonl` |
+
+显式指定 `--intent-base` 后，只加载同时给出的适配器和例句。命令行 `python -m health_agent` 也可以使用这三个参数。MLX 原生适配器可加 `--intent-closed-choice`。实验的 PEFT 适配器始终按五类打分，加载时转置 Q/V 的 A、B 矩阵，缩放系数为 `lora_alpha / r`。
+
+```sh
+python -m health_agent.web --qibu-home \
+  --intent-base .venv/models/Qwen3-4B-Instruct-2507-4bit \
+  --intent-adapter experiments/intent_experiment/artifacts_cloud_4b/adapter \
+  --intent-examples experiments/intent_experiment/phia_zh/extra.jsonl
+```
+
+启动后在 `/api/demo` 查看 `capabilities.intent_model` 和 `capabilities.intent_examples`，分别表示是否加载意图模型和已加载的例句数。开发工作台在 `details.route.model_choices` 记录实际模型选择。栖步的 `/api/qibu/chat` 在模型参与时返回 `understanding="intent_model"` 和五类之一的 `intent`。例如先查询上周步数，第二轮只问「那合计呢」，模型可从前文判断要查询，日期和数值仍由本地程序处理。专用的睡眠分期、心率、年龄问答、行动草稿与长期记忆保留原流程。模型不能返回 `set_goal`。无效标签和推理失败会触发澄清。
+
+## PHIA 中文数据
+
+原始问句来自 Mike A. Merrill 等人的 [PHIA 仓库](https://github.com/yahskapar/personal-health-insights-agent)和[论文](https://arxiv.org/abs/2406.06464)，适用 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)。仅使用两个工作簿的问题列。原表、译稿、改写和混合训练文件仅保存在本地 `phia_zh/`，不随 Apache-2.0 代码提交。工作簿和本项目已有的 Google PHA 合成日记录是不同数据源。
+
+1. 把 `Objective Query - PHIA.xlsx` 和 `Open-Ended Query - PHIA.xlsx` 放入 `experiments/intent_experiment/phia_zh/source/`。生成脚本会校验文件的 SHA-256。
+2. 首次翻译在单独环境安装 `ctranslate2` 和 `sentencepiece`，用 `--translator` 指向 [OPUS-MT 英译中模型](https://huggingface.co/gaudi/opus-mt-en-zh-ctranslate2) 的本地目录。已有 `translations.json` 时省略此参数即可重建。可选的 `refined.json` 按英文原题覆盖部分机器译稿。可选的 `edits.json` 以“工作簿名简写:Excel行号”为键，值为包含中文改写和分类标签的二元数组，标签为 null 表示不纳入训练。开放题逐行改写保存在这份本地文件里。缺少该文件时只会筛选规则可识别的统计问句。
+3. `bilingual.jsonl` 保存全部 4,172 行中英对照和翻译方式。机器初译只供校对。只将明确的统计问句和已筛选的开放题候选按输入去重，过滤与原有训练、验证和测试输入重复的问句，写入 `extra.jsonl`。原题没有栖步的五类标签，分类由规则和 AI 辅助完成，未经独立人工复核。普通阈值查询归为 `analyze`，核对已保存的目标才归为 `review_goal`。
+4. 运行时按相邻双字的 Dice 相似度选最多一个中文例句，至少命中三对且得分超过 0.55 才替换提示中的示例。这不会修改权重。用于训练的 `train.jsonl` 包含原训练集和新增例句，`valid.jsonl`、`test.jsonl` 保持逐字节不变。不要用例句库本身验证泛化能力。
+
+```sh
+DATA=experiments/intent_experiment/phia_zh
+python -m experiments.intent_experiment.phia_data --source "$DATA/source" --translator "$TRANSLATOR_PATH"
+# 仅在另行训练时使用有 BF16 支持的 CUDA 环境和新输出目录
+python -m experiments.intent_experiment.train_cuda --data "$DATA" --model "$MODEL_PATH" --out "$NEW_OUTPUT_PATH"
+```
+
 ## 数据和训练
 
 - 训练 270 条，验证 25 条，留出测试 60 条。留出集五类各 12 条，其中 10 条需要前文。训练集包含 13 个从论文 S1 改写的中文意图种子及其变体，共 52 条。其余样本由 AI 构造和标注，尚未经过独立人工复核。论文分析的 1,370 条原始用户提问没有纳入实验。 [Nature 论文补充材料 S1](https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11161-8/MediaObjects/41586_2026_11161_MOESM1_ESM.pdf#page=3)

@@ -1,19 +1,21 @@
 """User-facing Agent decisions and the database tools that execute them."""
 
 import json
+import operator
 import re
-from dataclasses import asdict, dataclass
+import statistics
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .domain import Metric, Window
+from .domain import Intent, Metric, Status, Window
 from .evidence import EvidenceResearch, EvidenceScope, local_concept
 from .model import WorkflowModel
 from .orchestrator import Orchestrator
-from .router import _number, _windows
+from .router import _CONDITION, _NEGATION, _TOPIC_ONLY, _WINDOW, _metrics, _number, _windows
 from .skills import SkillRegistry
 from .store import Store
 from .wearable import METRIC_LABELS, SLEEP_METRICS, WEARABLE_METRICS
@@ -95,6 +97,10 @@ class QibuTools:
     def context(self) -> dict:
         row = self.db.execute("SELECT value FROM qibu_context WHERE id = 1").fetchone()
         return json.loads(row[0]) if row else {}
+
+    def recent_for_intent(self) -> tuple[tuple[str, str], ...]:
+        rows = self.db.execute("SELECT message, reply FROM qibu_history ORDER BY id DESC LIMIT 2").fetchall()
+        return tuple((text[:80], json.loads(reply)["title"][:60]) for text, reply in reversed(rows))
 
     def remember(self, state: dict) -> None:
         with self.db:
@@ -222,6 +228,7 @@ _NEGATED = r"不想|不要|别安排|不用|取消|不需要"
 _MEDICAL = r"诊断|确诊|处方|用药|吃什么药|安眠药|急救|胸痛|呼吸困难|昏厥"
 _LUNCH = r"午休|午睡|午饭后|中午"
 _RECALL_REQUEST = r"按我平时|按我之前|按我的时间|按工作日|按午休时间"
+_STAT_QUERY = re.compile(r"中位数|标准差|最高值|最低值|最大值|最小值")
 
 
 def _minutes(text: str) -> int | None:
@@ -262,7 +269,7 @@ def _metric(text: str) -> str | None:
         return "awake_minutes"
     if re.search(r"睡眠分期|睡眠阶段", text):
         return "sleep_stages"
-    if re.search(r"睡眠|睡了|睡得|睡多久|睡几|睡了没|哪晚睡|几点睡|入睡", text):
+    if re.search(r"睡眠|睡了|睡得|睡多久|睡几|睡多少|睡了没|哪晚睡|几点睡|入睡", text):
         return "sleep_hours"
     if re.search(r"步数|走(?:了|得|多少|几步)", text):
         return "steps"
@@ -365,6 +372,30 @@ def _measure_display(metric: str, value: float) -> str:
     return _duration(value)
 
 
+def _metric_summary(metric: str, text: str, values: tuple[float, ...]) -> str | None:
+    """Compute the requested statistic from the selected observations, never from a model."""
+    if metric not in {"steps", "sleep_hours"}:
+        return None
+    if metric == "sleep_hours" and re.search(r"几天|几晚|多少天|多少晚", text):
+        threshold = re.search(r"(不超过|至少有?|超过|不足|不到|少于|正好是?)\s*(\d+(?:\.\d+)?)\s*(分钟|小时)", text)
+        if threshold:
+            op, number, unit = threshold.groups()
+            target = float(number) * (60 if unit == "小时" else 1)
+            tests = {"不超过": operator.le, "至少": operator.ge, "至少有": operator.ge,
+                     "超过": operator.gt, "不足": operator.lt, "不到": operator.lt, "少于": operator.lt,
+                     "正好": operator.eq, "正好是": operator.eq}
+            count = sum(tests[op](round(float(value) * 60, 6), target) for value in values)
+            return f"睡眠时长{threshold[0]}的有 {count} 天"
+    for pattern, name, compute in (
+        (r"中位数", "中位数", statistics.median), (r"标准差", "总体标准差", statistics.pstdev),
+        (r"最高|最多|最久|最长|最大值", "最高值", max), (r"最低|最少|最短|最小值", "最低值", min),
+        (r"一共|总共|合计|加起来|总和", "合计", sum),
+    ):
+        if re.search(pattern, text) and not re.search(r"平均|日均", text):
+            return f"{_METRICS[metric]}{name} {_measure_display(metric, compute(values))}"
+    return None
+
+
 def _source_line(provenance: dict | None, *, record_time: bool = True) -> str:
     if provenance is None:
         return "来源：未记录；最后同步：未知。"
@@ -419,6 +450,12 @@ class QibuAgent:
         state = self.tools.context()
         if re.search(_MEDICAL, text):
             return Reply("这个问题适合向专业人士咨询", ("我可以提供有出处的日常健康信息，也可以帮你查看记录。",))
+        if self.core.router.model is not None:
+            routed = self._route_metric(text, session, state, as_of)
+            if routed is not None:
+                reply, new_state = routed
+                self.tools.remember(new_state)
+                return reply
         decision, understanding = self.understand(text, state)
         # A supplied age answers an existing age question even when a model is unavailable.
         if state.get("awaiting_age") and re.fullmatch(r"(?:刚满|满)?[0-9一二两三四五六七八九十]+\s*(?:个)?[月岁](?:大|了)?[。！!？?]*", text):
@@ -432,6 +469,69 @@ class QibuAgent:
         reply, new_state = self._respond(decision, text, state, session, as_of, today)
         self.tools.remember(new_state)
         return Reply(**(asdict(reply) | {"intent": decision.intent, "understanding": understanding}))
+
+    def _route_metric(self, text: str, session: str, state: dict, as_of: date) -> tuple[Reply, dict] | None:
+        """Use the shared router only for sleep/steps. Keep Qibu's other intents and write paths separate."""
+        if (state.get("pending_action") or state.get("awaiting_age")
+                or _fallback(text, state).intent not in {"records", "coach", "unknown"}
+                or _action_kind(text) or re.search(r"记住|保存|设为|设置|设定|改为|改成|调成", text)):
+            return None
+        previous = state.get("last_query") or {}
+        metric = _metric(text) or previous.get("metric") or state.get("intent_metric")
+        if metric not in {Metric.SLEEP, Metric.STEPS} or len(_metrics(text)) > 1:
+            return None
+        if re.search(r"[，,。！？!?；;].*\S", text):
+            return None  # keep composite requests on their existing path
+        simple = text.rstrip("。！!？? ")
+        if _TOPIC_ONLY.fullmatch(simple):
+            return Reply("你想查记录、了解指标含义，还是讨论下一步？"), state
+        if (_WINDOW.fullmatch(simple) or re.fullmatch(r"前晚|昨夜|前天|那?(?:睡眠|步数)(?:呢)?", simple)
+                or re.search(_ABS_DATE, text) or re.search(r"\d{1,2}[月/]\d", text)):
+            return None
+        if _NEGATION.search(text) or _CONDITION.search(text):
+            return Reply("好的，这次先不处理。"), state
+        if _STAT_QUERY.search(text) and not re.search(r"什么|含义|怎么|解读|解释|如何|代表|说明", text):
+            reply, updated = self._read_records(Decision(intent="records", metric=metric), text, state, as_of,
+                                                inherit_window=True)
+            return replace(reply, intent="records"), updated
+        context = replace(self.tools.store.context(session), last_metric=Metric(metric),
+                          recent=self.tools.recent_for_intent(), pending_message=None)
+        route = self.core.router.plan(text, context, as_of)
+        source = "intent_model" if route.model_choices else "rules"
+        if route.model_choices == ("unknown",):
+            return Reply("你想查记录、了解指标含义，还是讨论下一步？", understanding=source), state
+        if len(route.tasks) != 1 or route.tasks[0].status is not Status.ACTIVE:
+            return None
+        task = route.tasks[0]
+        if task.intent in {Intent.PLAN, Intent.REVIEW}:
+            if (task.intent is Intent.REVIEW and not task.explicit_window and previous.get("metric") == metric
+                    and previous.get("start")):
+                window = Window(date.fromisoformat(previous["start"]), date.fromisoformat(previous["end"]))
+                route = replace(route, tasks=(replace(task, windows=(window,), explicit_window=True),))
+            turn = self.core.run(text, session, as_of, prepared_route=route)
+            agents = tuple(dict.fromkeys(item.agent for item in turn.trace))
+            title = "目标复盘" if task.intent is Intent.REVIEW else "一起安排下一步"
+            return Reply(title, (turn.reply,), intent=task.intent.value, understanding=source,
+                         agents=agents), {"intent_metric": metric}
+        if not route.model_choices:
+            return None
+        if task.intent is Intent.ANALYZE:
+            reply, updated = self._read_records(Decision(intent="records", metric=metric), text, state, as_of,
+                                                inherit_window=True)
+        elif task.intent is Intent.EXPLAIN:
+            if metric == Metric.SLEEP and re.search(r"够不够|够吗|够不够睡|足够", text):
+                reply, updated = self._explain(Decision(intent="knowledge", area="sleep_by_age"), text, state)
+                return replace(reply, intent=task.intent.value, understanding=source), updated
+            if re.search(r"含义|数字|结果|数据|区间|口径|图表", text):
+                turn = self.core.run(text, session, as_of, prepared_route=route)
+                reply = Reply("数据解读", (turn.reply,), agents=tuple(dict.fromkeys(item.agent for item in turn.trace)))
+            else:
+                area = "activity" if metric == Metric.STEPS else "sleep_quality"
+                reply, _ = self._explain(Decision(intent="knowledge", area=area), text, state)
+            updated = state if previous.get("metric") == metric else {"intent_metric": metric}
+        else:
+            return None
+        return replace(reply, intent=task.intent.value, understanding=source), updated
 
     def _respond(self, decision: Decision, text: str, state: dict, session: str,
                  as_of: date, today: date) -> tuple[Reply, dict]:
@@ -495,7 +595,8 @@ class QibuAgent:
             "pending_action": {"kind": action, "days": days},
         }
 
-    def _read_records(self, decision: Decision, text: str, state: dict, as_of: date) -> tuple[Reply, dict]:
+    def _read_records(self, decision: Decision, text: str, state: dict, as_of: date, *,
+                      inherit_window: bool = False) -> tuple[Reply, dict]:
         previous = state.get("last_query")
         measured = _metric(text)
         if measured is None and re.search(r"心率|心跳|heart\s*rate|\bpulse\b", text.lower()):
@@ -508,6 +609,8 @@ class QibuAgent:
             metric = "sleep_hours"
         try:
             window = _window(text, as_of, previous)
+            if not window and inherit_window and previous and previous.get("metric") == metric and previous.get("start"):
+                window = Window(date.fromisoformat(previous["start"]), date.fromisoformat(previous["end"]))
         except ValueError as error:
             return Reply("需要确认日期", (str(error),)), state
         if not metric:
@@ -540,6 +643,7 @@ class QibuAgent:
             title = f"{prefix}{label} {display}"
         else:
             title = f"{label}{'合计' if total else '日均'} {display}"
+        title = _metric_summary(metric, text, values) or title
         alignment = "，按入睡日查询" if metric in SLEEP_METRICS else ""
         lines = [f"{source}{alignment}，有 {len(values)} 条记录，窗口共 {window.days} 天。"]
         if window.days == 1 and metric in SLEEP_METRICS:

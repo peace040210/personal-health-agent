@@ -82,6 +82,7 @@ def main() -> int:
     parser.add_argument("--deepseek-env", type=Path, help="读取指定的并行智算云配置，使用 DeepSeek V4.1 Flash 进行编排")
     parser.add_argument("--intent-base", type=Path, help="用 MLX 基础权重执行意图识别")
     parser.add_argument("--intent-adapter", type=Path, help="意图识别 LoRA 适配器目录")
+    parser.add_argument("--intent-examples", type=Path, help="本地五类中文意图例句 JSONL")
     parser.add_argument("--intent-closed-choice", action="store_true", help="在 MLX 意图模型的五个合法标签中直接评分")
     parser.add_argument("--ds-sandbox", action="store_true", help="用配置的模型启用步数与睡眠的 Python 沙箱联合分析")
     parser.add_argument("--de-evidence", action="store_true", help="启用 DE 的外部证据检索和核查")
@@ -141,8 +142,8 @@ def main() -> int:
     evolve.add_argument("--candidates", type=int, default=2)
     evolve.add_argument("--no-experience", action="store_true", help="不读取或写入跨次运行的进化经验")
     options = parser.parse_args()
-    if options.intent_adapter and not options.intent_base:
-        parser.error("--intent-adapter 需要同时指定 --intent-base。")
+    if (options.intent_adapter or options.intent_examples) and not options.intent_base:
+        parser.error("--intent-adapter 和 --intent-examples 需要同时指定 --intent-base。")
     if options.intent_closed_choice and not options.intent_base:
         parser.error("--intent-closed-choice 需要同时指定 --intent-base。")
     if options.ds_sandbox and not (options.deepseek_env or options.model):
@@ -219,7 +220,8 @@ def main() -> int:
             return 0
         backends = {
             "intent_model": MlxIntent(options.intent_base, options.intent_adapter,
-                                      closed_choice=options.intent_closed_choice) if options.intent_base else None,
+                                      closed_choice=options.intent_closed_choice,
+                                      examples=options.intent_examples) if options.intent_base else None,
             "workflow_model": workflow_model,
             "ds_model": (workflow_model or model) if options.ds_sandbox else None,
             "tool_model": (workflow_model or model) if options.tool_calls else None,
