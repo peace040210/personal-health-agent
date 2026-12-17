@@ -116,7 +116,27 @@ class DeepSeekWorkflow:
         }
         if configuration.get("OPENAI_BASE_URL", "").rstrip("/") != self.BASE_URL:
             raise ValueError("配置中的网关地址与已配置的 DeepSeek 网关不一致。")
-        self._token = configuration.get("OPENAI_API_KEY", "")
+        self._configure(configuration.get("OPENAI_API_KEY", ""))
+
+    @classmethod
+    def prompt(cls) -> "DeepSeekWorkflow":
+        """Interactive local startup without credentials in command-line arguments or files."""
+        import getpass
+        import sys
+        import warnings
+
+        if not sys.stdin.isatty():
+            raise ValueError("安全输入需要本机交互终端。")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass("Paratera API key (hidden): ").strip()
+        client = cls.__new__(cls)
+        client._configure(token)
+        return client
+
+    def _configure(self, token: str) -> None:
+        self.last_usage = {}
+        self._token = token
         if not self._token:
             raise ValueError("配置文件缺少 OPENAI_API_KEY。")
         context = ssl.create_default_context()
@@ -141,10 +161,16 @@ class DeepSeekWorkflow:
         }
         request = Request(self.BASE_URL + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                           headers={"Content-Type": "application/json"}, method="POST")
+        self.last_usage = {}
         request.add_unredirected_header("Authorization", f"Bearer {self._token}")
         try:
             with self.opener.open(request, timeout=35 if max_tokens > 640 else 15) as response:
-                result = json.load(response)["choices"][0]["message"]
+                document = json.load(response)
+                usage = document.get("usage") if isinstance(document, dict) else None
+                if isinstance(usage, dict):
+                    self.last_usage = {k: usage[k] for k in ("prompt_tokens", "completion_tokens")
+                                       if type(usage.get(k)) is int}
+                result = document["choices"][0]["message"]
             return result if isinstance(result, dict) else None
         except (URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError):
             return None

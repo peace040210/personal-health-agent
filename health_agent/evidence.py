@@ -3,7 +3,8 @@
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, replace
 
 from .domain import Metric
 from .ds_analysis import VerifiedComparison
@@ -37,6 +38,11 @@ _OUTCOME = {
 }
 _TIME = re.compile(r"same[ -]night|following night|subsequent night|night following|evening and subsequent sleep", re.I)
 _STUDY_TIME = re.compile(r"\b(?:\d+[ -](?:week|month)s? (?:training|intervention)|long[ -]term intervention)\b", re.I)
+_LONG = re.compile(r"\blong[ -]term\b|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+                   r"[ -](?:week|month|year)s?\b", re.I)
+_STAGE = re.compile(r"\b(?:deep|light|slow[ -]wave|N[123]|REM|non[ -]?REM)\s+sleep duration\b", re.I)
+_MISSING = re.compile(r"\b(?:not|never|without|no)\s+(?:the\s+)?"
+                      r"(?:same[ -]night|measur\w*|assess\w*|record\w*|pair\w*|match\w*|align\w*)\b", re.I)
 _CONCEPT_REQUEST = re.compile(r"什么是|是什么意思|是什么|啥意思|怎么(?:算|区分|理解|定义|记录)|如何(?:计算|定义|对应)|"
                               r"(?:记录|记)什么|每周.{0,8}多少|解释一下|有什么区别|多长时间|至少几天|"
                               r"留意哪些|有意义吗|是哪条|需要.{0,8}多久")
@@ -277,6 +283,15 @@ def _fit(scope: EvidenceScope, doc: EvidenceDocument) -> str:
     return "context" if _OUTCOME["sleep_hours"].search(text) else ""
 
 
+def _supported_quote(scope: EvidenceScope, doc: EvidenceDocument, quote: str) -> bool:
+    """A new direct citation needs the requested measures and timing in the quoted passage itself."""
+    quote = quote.removesuffix("…")
+    outcome_text = _STAGE.sub("", quote) if scope.outcome == "sleep_hours" else quote
+    return bool(doc.source == "PubMed" and quote in doc.text and len(quote.split()) <= 25
+                and len(quote) <= 300 and not _LONG.search(doc.search_text) and not _MISSING.search(quote)
+                and _STEP.search(quote) and _OUTCOME[scope.outcome].search(outcome_text) and _TIME.search(quote))
+
+
 def _local_support(scope: EvidenceScope, result: KnowledgeResult, doc: EvidenceDocument) -> bool:
     if not _fit(scope, doc):
         return False
@@ -332,6 +347,12 @@ class JointTrace:
     direct: bool
 
 
+# The offline evaluators construct their own research instances. Only their
+# synchronous regression pass inherits a temporary overlay, never other requests.
+JointRetries = dict[tuple[Metric, str, Search, bool], Search]
+_audit_retries: ContextVar[JointRetries | None] = ContextVar("de_audit_retries", default=None)
+
+
 class EvidenceResearch:
     def __init__(self, sources: EvidenceSources, model: WorkflowModel | None = None,
                  knowledge: KnowledgeBase | None = None, *, trace: Callable[[dict], None] | None = None):
@@ -341,6 +362,7 @@ class EvidenceResearch:
         self.trace = trace
         # Only the Qibu request opts in. No replay, workbench or CLI learns from its own output.
         self.observe_joint: Callable[[JointTrace], tuple[Finding, ...]] | None = None
+        self.joint_retries = _audit_retries.get()
 
     def _choose(self, scope: EvidenceScope, searches: tuple[Search, ...], gap: str, skill: ActiveSkill | None,
                 *, ordered: bool = False) -> tuple[Search, bool]:
@@ -478,6 +500,11 @@ class EvidenceResearch:
             for round_number, searches in enumerate((initial, followup) if use_online else (), 1):
                 if round_number == 2 and policy.joint_search_order == "adaptive":
                     _, searches = _searches(scope, policy, empty=investigations[-1].status == "empty")
+                if (round_number == 2 and self.joint_retries and scope.joint and not scope.population
+                        and investigations[-1].status in ("ok", "empty")):
+                    key = (scope.metric, scope.outcome, attempts[0][0], investigations[-1].status == "empty")
+                    if replacement := self.joint_retries.get(key):
+                        searches = (replacement,)
                 if round_number == 2 and investigations and investigations[-1].status == "unavailable":
                     alternatives = tuple(item for item in searches if item.tool != investigations[-1].tool)
                     searches = alternatives or searches
@@ -485,7 +512,7 @@ class EvidenceResearch:
                                                ordered=scope.joint and policy.joint_search_order != "legacy")
                 used_model |= planned
                 docs = self._investigate(choice, round_number, investigations)
-                if self.observe_joint and scope.joint:
+                if (self.observe_joint or self.joint_retries) and scope.joint:
                     attempts.append((choice, docs))
                 for doc in docs:
                     documents.setdefault(doc.url, doc)
@@ -495,6 +522,19 @@ class EvidenceResearch:
                 gap = ("Retrieved only contextual results; the exposure, outcome, or same-night time order is missing."
                        if any(fits) else "No usable sources were returned.")
             findings, examined = self._examine(scope, documents, skill)
+            if attempts and attempts[-1][0].name == "generated_pubmed_retry":
+                # Each reuse has fresh documents. A model-selected excerpt may be
+                # literal yet omit a required cue. Retry with the deterministic excerpt.
+                checked = []
+                for finding in findings:
+                    if finding.fit == "direct":
+                        doc = documents[finding.url]
+                        if not _supported_quote(scope, doc, finding.quote):
+                            finding = replace(finding, quote=_excerpt(doc, scope))
+                            if not _supported_quote(scope, doc, finding.quote):
+                                continue
+                    checked.append(finding)
+                findings = tuple(checked)
             used_model |= examined
             if scope.joint:
                 if self.observe_joint and not scope.population:

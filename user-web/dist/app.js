@@ -1,7 +1,7 @@
 import { average, createHealthData, dayLabel, duration } from './health.mjs?v=4'
 import { actionLabels } from './today-action.mjs'
-import { createAgentClient } from './agent-client.mjs?v=8'
-import { escapeHTML as escape, learningRecord, learningReply, repairExpired } from './learning.mjs'
+import { createAgentClient } from './agent-client.mjs?v=9'
+import { analysisStatus, escapeHTML as escape, learningRecord, learningReply, repairExpired } from './learning.mjs?v=3'
 
 const $ = id => document.getElementById(id)
 const number = new Intl.NumberFormat('zh-CN')
@@ -33,13 +33,14 @@ function setBusy() {
   $('learning-toggle').disabled = busy || readingLearning || !learning
   $('learning-rollback').disabled = busy || readingLearning || !learning?.can_rollback
   $('learning-retry').disabled = busy || readingLearning
+  $('deepseek-opt-in').disabled = busy || readingLearning || !learning?.ai?.available
   const offer = $('messages').querySelector('.repair-offer')
   if (offer) {
     const expired = learning?.enabled && repairExpired(offer.dataset, learning, agentState?.as_of)
     const reveal = offer.hidden && learning?.enabled && !expired
     offer.hidden = !learning?.enabled || expired
     offer.nextElementSibling.hidden = !expired
-    offer.querySelectorAll('button').forEach(button => { button.disabled = busy || readingLearning })
+    offer.querySelectorAll('button, input').forEach(control => { control.disabled = busy || readingLearning })
     if (reveal) $('messages').scrollTop = $('messages').scrollHeight
   }
 }
@@ -238,6 +239,10 @@ function renderLearning(state, status = '') {
   learning = state
   $('learning-badge').textContent = !state ? ' · 暂不可用' : state.enabled ? '' : ' · 已暂停'
   $('learning-content').hidden = !state
+  $('deepseek-setting').hidden = !state?.ai
+  $('deepseek-choice').hidden = $('deepseek-help').hidden = !state?.ai?.available
+  $('deepseek-opt-in').checked = state?.ai?.enabled === true
+  $('deepseek-state').textContent = analysisStatus(state)
   $('learning-record').innerHTML = state ? learningRecord(state) : ''
   $('learning-toggle').textContent = state?.enabled ? '暂停学习' : '恢复学习'
   $('learning-retry').hidden = !!state
@@ -266,14 +271,22 @@ async function refreshLearning(status = '') {
 async function changeLearning(operation) {
   if (!agent || !learning || sending || switching || writing || readingLearning) return
   if (operation === 'rollback' && !learning.can_rollback) return
+  const consent = operation === 'enable_ai' || operation === 'disable_ai'
+  if (consent && !learning.ai?.available) return
   writing = true
   setBusy()
   $('learning-status').textContent = '正在更新…'
   try {
     const state = await agent.changeLearning(operation, learning.version)
     markHistoricalNotes()
-    renderLearning(state, operation === 'rollback' ? '已撤销最近一次学习并暂停。' :
-      state.enabled ? '已恢复学习。' : '已暂停学习，已学规则仍然生效。')
+    const notes = {
+      rollback: '已撤销最近一次学习并暂停。',
+      pause: '已暂停学习，已学规则仍然生效。',
+      resume: '已恢复学习。',
+      enable_ai: '已保存 DeepSeek 分析授权。',
+      disable_ai: '已取消 DeepSeek 分析授权。',
+    }
+    renderLearning(state, notes[operation])
   } catch (error) {
     await refreshLearning(error.message)
   } finally {
@@ -282,15 +295,35 @@ async function changeLearning(operation) {
   }
 }
 
-async function repairReply(button) {
+function editCorrection(open) {
+  const form = $('correction-form')
+  if (!form) return
+  const toggle = form.parentElement.querySelector('[data-edit-query]')
+  toggle.setAttribute('aria-expanded', String(open))
+  form.hidden = !open
+  if (open) {
+    $('messages').scrollTop = $('messages').scrollHeight
+    $('correction-text').focus()
+  } else {
+    form.reset()
+    $('correction-text').setCustomValidity('')
+    toggle.focus()
+  }
+}
+
+async function repairReply(source, correction) {
   if (!agent || !learning?.enabled || sending || switching || writing || readingLearning) return
-  const offer = button.closest('.repair-offer')
+  const offer = source.closest('.repair-offer')
   if (!offer || offer.hidden) return
+  const turnId = offer.dataset.turnId
+  const submit = source.querySelector('button[type="submit"]')
+  if (submit) submit.textContent = '正在重算…'
   writing = true
   setBusy()
-  $('chat-status').textContent = '正在按所选指标重新计算…'
+  $('chat-status').textContent = correction ? '正在按改正后的问法重新计算…' : '正在按所选指标重新计算…'
   try {
-    const result = await agent.repair(offer.dataset.turnId, button.dataset.repairMetric)
+    const result = correction ? await agent.feedback(turnId, correction) :
+      await agent.repair(turnId, source.dataset.repairMetric)
     const historical = !result.learning.enabled ||
       (offer.dataset.version && Number(offer.dataset.version) + 1 !== result.learning.version)
     offer.closest('.bubble').outerHTML = assistantBubble(result.reply, { latest: false, historical })
@@ -305,7 +338,11 @@ async function repairReply(button) {
         agentState = await agent.read()
         renderHistory(agentState.history)
         renderMemory()
-        if (!error.status && agentState.history.at(-1)?.reply.repair?.turn_id !== offer.dataset.turnId) {
+        const latest = agentState.history.at(-1)?.reply
+        if (correction && latest?.feedback?.turn_id === turnId && $('correction-text')) {
+          $('correction-text').value = correction
+          editCorrection(true)
+        } else if (!error.status && latest?.repair?.turn_id !== turnId) {
           $('chat-status').textContent = '请求中断，已同步最新会话。请以最近的回复为准。'
         }
       } catch {
@@ -315,6 +352,7 @@ async function repairReply(button) {
     }
     await refreshLearning()
   } finally {
+    if (submit) submit.textContent = '重新计算'
     writing = false
     setBusy()
   }
@@ -612,6 +650,30 @@ $('learning-rollback').addEventListener('click', event => {
   if (event.detail <= 1) void changeLearning('rollback')
 })
 $('learning-retry').addEventListener('click', () => { if (agent && agentState) void refreshLearning() })
+$('deepseek-opt-in').addEventListener('change', event => {
+  const operation = event.currentTarget.checked ? 'enable_ai' : 'disable_ai'
+  // The checkmark reflects the saved choice, including when a request fails.
+  event.currentTarget.checked = learning?.ai?.enabled === true
+  void changeLearning(operation)
+})
+$('messages').addEventListener('submit', event => {
+  if (event.target.id !== 'correction-form') return
+  event.preventDefault()
+  const input = $('correction-text')
+  const correction = input.value.trim()
+  if (!correction) {
+    input.setCustomValidity('请先写下想查的问题。')
+    input.reportValidity()
+    return
+  }
+  void repairReply(event.target, correction)
+})
+$('messages').addEventListener('input', event => {
+  if (event.target.id === 'correction-text') event.target.setCustomValidity('')
+})
+$('messages').addEventListener('keydown', event => {
+  if (event.target.id === 'correction-text' && event.key === 'Escape' && !event.isComposing) editCorrection(false)
+})
 
 $('plan-form').addEventListener('submit', event => {
   event.preventDefault()
@@ -645,6 +707,8 @@ document.addEventListener('click', event => {
   if (agent && button.dataset.agentRemove) void changeAgentAction(button, button.dataset.agentRemove, 'remove')
   if (agent && button.dataset.memoryDraft) void changeMemory(button, button.dataset.memoryOperation, button.dataset.memoryDraft)
   if (agent && button.dataset.repairMetric) void repairReply(button)
+  if (agent && button.hasAttribute('data-edit-query')) editCorrection($('correction-form').hidden)
+  if (agent && button.hasAttribute('data-cancel-query')) editCorrection(false)
   if (toggleToday) {
     const action = currentToday().actions.find(item => item.kind === toggleToday)
     if (action) {

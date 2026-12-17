@@ -50,6 +50,7 @@ export function createAgentClient() {
     learning: () => request('learning?session_id=' + encodeURIComponent(id)),
     changeLearning: (operation, version) => request('learning', { operation, version }),
     repair: (turnId, metric) => request('repair', { turn_id: turnId, metric }),
+    feedback: (turnId, correction) => request('feedback', { turn_id: turnId, correction }),
     change: (action, operation, day) => request('actions', { action_id: action, operation, day }),
     memory: (operation, draft) => request('memory', { operation, draft_id: draft }),
   }

@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createHealthData } from '../dist/health.mjs'
 import { createAgentClient } from '../dist/agent-client.mjs'
-import { learningRecord, learningReply, repairExpired } from '../dist/learning.mjs'
+import { analysisStatus, learningRecord, learningReply, repairExpired } from '../dist/learning.mjs'
 
 const dataset = JSON.parse(readFileSync(new URL('../dist/data.json', import.meta.url)))
 const health = createHealthData(dataset)
@@ -166,4 +166,72 @@ test('a previous offer stays expired after resuming learning or changing the ref
   assert.equal(repairExpired(offer, { version: 2 }, '2024-12-15'), true)
   assert.equal(repairExpired(offer, { version: 0 }, '2024-12-16'), true)
   assert.equal(repairExpired({}, { version: 1 }, '2024-12-15'), false)
+})
+
+test('a correction is sent only to the local feedback endpoint, independently of AI consent', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url, init.method, JSON.parse(init.body)])
+    return Response.json({ ok: true })
+  })
+  const client = createAgentClient()
+  const session_id = client.current()
+  const turn_id = crypto.randomUUID()
+  const correction = '我想看昨天步数的平均值'
+  await client.feedback(turn_id, correction)
+  await client.changeLearning('enable_ai', 1)
+  await client.changeLearning('disable_ai', 2)
+  assert.deepEqual(calls, [
+    ['/api/qibu/feedback', 'POST', { session_id, turn_id, correction }],
+    ['/api/qibu/learning', 'POST', { session_id, operation: 'enable_ai', version: 1 }],
+    ['/api/qibu/learning', 'POST', { session_id, operation: 'disable_ai', version: 2 }],
+  ])
+})
+
+test('the newest eligible answer has a short correction form without a prefilled prompt', () => {
+  const answer = { feedback: { turn_id: crypto.randomUUID(), message: '原始问法' } }
+  const html = learningReply(answer)
+  assert.match(html, /没解决.*correction-form.*maxlength="160".*重新计算/)
+  assert.doesNotMatch(html, /原始问法/)
+  assert.equal(learningReply(answer, { latest: false }), '')
+  assert.equal(learningReply({ feedback: {} }), '')
+  assert.equal(learningReply({ intent: 'query' }), '')
+})
+
+test('AI opt-in is distinct from learning, availability and local rule activation', () => {
+  const ai = { available: true, enabled: true, model: 'deepseek-chat', pending: 2 }
+  assert.equal(analysisStatus({ enabled: true }), '')
+  assert.match(analysisStatus({ enabled: true, ai }), /已允许.*deepseek-chat.*待处理 2 条/)
+  assert.match(analysisStatus({ enabled: true, ai: { ...ai, enabled: false } }), /未授权/)
+  assert.match(analysisStatus({ enabled: false, ai }), /已暂停.*不会生成/)
+  assert.match(analysisStatus({ enabled: true, ai: { ...ai, available: false } }), /尚未配置/)
+})
+
+test('the opt-in starts disabled and links the data disclosure to its checkbox', () => {
+  const html = readFileSync(new URL('../dist/index.html', import.meta.url), 'utf8')
+  const input = html.match(/<input id="deepseek-opt-in"[^>]*>/)?.[0] ?? ''
+  assert.match(input, /type="checkbox".*disabled/)
+  assert.doesNotMatch(input, /checked/)
+  assert.match(input, /aria-describedby="deepseek-help deepseek-state"/)
+  const help = html.match(/<div id="deepseek-help"[^>]*>([\s\S]+?)<\/div>/)?.[1] ?? ''
+  assert.match(help, /遮盖.*日期和数值.*失败类型.*参数类型.*触发模板/)
+  assert.match(help, /不会发送.*健康记录.*原回答.*纠正句原文.*会话标识/)
+  assert.match(help, /本机核验.*没有写入权限/)
+})
+
+test('the review shows only the model assessment and its decision, with no raw prompt fields', () => {
+  const state = { enabled: true, version: 1, failures: 1, recent: [], rules: [] }
+  const latest = {
+    diagnosis: '统计方式不匹配', name: '日均步数', instructions: '按天计算 <平均值>',
+    reason: '本地回放通过', message: '原始问法', correction: '原始纠正句', tool_arguments: '原始参数',
+  }
+  for (const [status, label] of Object.entries({
+    accepted: '已采纳', rejected: '已拒绝', failed: '处理失败', pending: '等待核验',
+  })) {
+    const html = learningRecord({ ...state, ai: { latest: { ...latest, status } } })
+    assert.ok(html.includes(label))
+    assert.match(html, /统计方式不匹配.*日均步数.*按天计算 &lt;平均值&gt;.*本地回放通过/)
+    assert.doesNotMatch(html, /原始|<平均值>/)
+  }
+  assert.doesNotMatch(learningRecord(state), /DeepSeek/)
 })
