@@ -112,12 +112,58 @@ export interface Candidate {
   cases: Record<string, Probe>
   regressions: string[]
 }
-export interface Evolution {
+export interface LegacyEvolution {
+  schema?: undefined
   run: string
   version: string
+  status?: string
   baseline: Record<Split, Score>
   final: Record<Split, Score>
   cases: Record<string, Probe>
   candidates: Candidate[]
   lessons: { what_changed: string; recovered_families: string[] }[]
 }
+
+export interface RetrievalScore { hits: number; total: number; calls: number }
+export interface Comparison {
+  before: RetrievalScore
+  after: RetrievalScore
+  fixed: number
+  lost: number
+  groups?: number
+  ci95?: [number, number]
+}
+export interface Proposal {
+  id: string
+  parent: string
+  edit: string
+  reason: string
+  disposition?: string
+  dev: RetrievalScore
+  fixed: number
+  lost: number
+  frontier: boolean
+}
+export interface EvolutionReport {
+  schema: 'skill-evolution/v2'
+  can_run: boolean
+  run_dataset: 'public' | 'replay'
+  origin: 'sample' | 'local'
+  dataset: 'public' | 'replay'
+  run: string
+  parent: string
+  proposer: string
+  status: 'staged' | 'rejected' | 'unchanged'
+  probed: string
+  version: string | null
+  reason: string
+  baseline: RetrievalScore
+  final: RetrievalScore
+  rounds: { generation: number; candidates: Proposal[] }[]
+  diagnosis: { label: string; count: number }[]
+  changes: string[]
+  validation: Comparison
+  test: Comparison | null
+  guards: { name: string; passed: boolean; detail: string }[]
+}
+export type Evolution = LegacyEvolution | EvolutionReport

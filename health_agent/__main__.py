@@ -139,7 +139,9 @@ def main() -> int:
     evolve.add_argument("--output", required=True, type=Path)
     evolve.add_argument("--parent", help="指定父版本，默认继承输出目录最近发布的 DE 版本")
     evolve.add_argument("--generations", type=int, default=3)
-    evolve.add_argument("--candidates", type=int, default=2)
+    evolve.add_argument("--candidates", type=int, default=6)
+    evolve.add_argument("--evidence-archive", type=Path, help="本机 Evidence Inference 2.0 固定版本压缩包")
+    evolve.add_argument("--cache", type=Path, help="分区候选缓存目录，默认位于输出目录的 cache 下")
     evolve.add_argument("--no-experience", action="store_true", help="不读取或写入跨次运行的进化经验")
     options = parser.parse_args()
     if (options.intent_adapter or options.intent_examples) and not options.intent_base:
@@ -150,8 +152,8 @@ def main() -> int:
         parser.error("--ds-sandbox 需要 --deepseek-env 或 --model。")
     if options.tool_calls and not (options.deepseek_env or options.model):
         parser.error("--tool-calls 需要 --deepseek-env 或 --model。")
-    if options.command == "evolve-de" and not (options.deepseek_env or options.model):
-        parser.error("evolve-de 需要 --deepseek-env 或 --model。")
+    if options.command == "evolve-de" and options.cache and not options.evidence_archive:
+        parser.error("--cache 需要 --evidence-archive。")
 
     try:
         versions = {}
@@ -185,11 +187,17 @@ def main() -> int:
         model = Ollama(options.model) if options.model else None
         workflow_model = DeepSeekWorkflow(options.deepseek_env) if options.deepseek_env else None
         if options.command == "evolve-de":
+            loader = None
+            if options.evidence_archive:
+                from experiments.skill_benchmark.adapter import load_trials
+
+                def loader(split):
+                    return load_trials(options.evidence_archive, split, options.cache or options.output / "cache")
             report = evolve_de(workflow_model or model, skills, options.output, generations=options.generations,
                                candidates=options.candidates, use_experience=not options.no_experience,
-                               parent=versions.get("DE"))
+                               parent=versions.get("DE"), loader=loader)
             print(json.dumps(report, ensure_ascii=False, indent=2))
-            return int(report["status"] in {"no_valid_proposals", "holdout_rejected", "golden_rejected"})
+            return int(report["status"] in {"no_valid_proposals", "holdout_rejected", "golden_rejected", "validation_rejected"})
         knowledge = KnowledgeBase(options.evidence_kb) if options.evidence_kb else None
         if options.command == "kb-import":
             if knowledge is None:

@@ -98,30 +98,56 @@ python3 -m health_agent --deepseek-env "$MODEL_ENV" --skills --ds-sandbox \
 
 ## DE Skill 离线自进化
 
-[公开论文迁移评测](../experiments/skill_benchmark/README.md)按文章分离开发、验证、测试数据，记录每项候选策略修复和新增的错例。原有合成回放继续用于核对检索顺序、引用和工具边界。
-
-用 12 个合成检索场景的 60 条提问做回放，同一场景的 5 条表达留在同一切分。开发集、验证集和留出集分别是 30、15、15 条。模型根据开发集的失败轨迹和既有经验提出候选，程序生成独立版本，使用相同返回资料复测。最终候选还需通过黄金回归与留出集检查。通过全部门禁才暂存版本并把经验写入 `experience/`，后续运行会读取这些经验。命令用已有模型提出候选，评测使用固定的检索服务回放。
-
-当前可变更的是 DE 联合证据检索的两轮查询策略和对应 Skill 说明。两轮预算、结果匹配、逐字引文校验、工具权限和评测数据由程序控制。评分覆盖证据匹配、引用和因果边界。回放结果用于验证策略行为，真实检索的成效需另行测量。流程借鉴了 Harness² 的轨迹反馈和经验复用。 [Harness²](https://arxiv.org/html/2610.14224v1#S2)
+在开发工作台打开 [Skill 自进化](http://127.0.0.1:8765/#evolution) 查看失败原因、每一代的候选、逐项修改和验收结果。[页面截图](demo-evolution.png)使用仓库随附的公开评测快照。给工作台指定独立的输出目录后，可点击「运行自进化」，直接在本机重放、改写和检查新版本。网页端无需模型或 API 密钥，运行过程中不会读取用户对话或健康记录。
 
 ```sh
-python3 -m health_agent eval-de --split dev
-python3 -m health_agent --deepseek-env "$MODEL_ENV" evolve-de --output .skill-evolution
-python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" eval-de --split test
-python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" eval-de --split golden
-python3 -m health_agent --skill-root .skill-evolution --skill-version "DE=$DE_VERSION" \
-  --trace skill-run DE "查步数和当晚的深睡时长" --joint
+npm --prefix web ci
+npm --prefix web run build
+python -m health_agent.web --evolution-root .skill-evolution
 ```
 
-复用同一个 `--output` 可跨次继承。首次使用该目录时从 `v1` 开始。通过复核的版本写入 `HEAD.json`，下次 `evolve-de` 从这里选父版本。报告记录 `parent_version`、`head_before` 和下一次发布的序号 `generation_index`。没有候选通过时继续沿用当前父版本。可用 `evolve-de --parent VERSION` 指定历史版本进行比较，显式选择旧父版本时，试验产物仍会保存，默认版本指针留在当前发布版。独立的进化链可使用单独的输出目录。
+### 一个失败如何变成一条规则
 
-黄金回归集来自 `health_agent/evals/golden_cases.json`，目前执行 12 条从原评测集抽出的已确认用例。还有 10 个待确认的草稿槽位。`evolve-de` 首次运行时以当前发布版建立 `golden_baseline.json`，首次发布前以所选父版本建立。候选须保住冻结基准和当前父版本各自通过的黄金题，并通过来源与行为校验。黄金门禁失败时报告为 `golden_rejected`，逐题对照写入本轮的 `golden.json`。黄金集用于回归守护。原 `test` 切分单独报告留出集分数。黄金题内容变更后使用独立输出目录建立新基准。
+内置回放中，「有没有论文比较每日步数和当晚总睡眠时长」的第一轮严格检索没有结果。原策略随后放宽到一般身体活动。开发回放发现，保留步数和睡眠指标、只去掉检索式中的时序限制可以找回目标论文。新版本仍须在原文中核实当晚的时序。放宽检索条件不会放宽直接证据的判断标准。
 
-将 `DE_VERSION` 设为报告中的 `released_version`。在协作命令中使用相同的版本参数即可启用，切回 `DE=v1` 可回滚。每次进化会保留报告、候选和逐例回放。
+```mermaid
+flowchart TD
+  A["加载父版本及同一开发集的经验"] --> B["复现失败并区分补查错误、排序错误和无证据"]
+  B --> C["按错例提出修改，可选本地模型"]
+  C --> D["写入候选 SKILL.md 和 policy.json，重新加载"]
+  D --> E["比较开发集修复、回退、分组表现与调用次数"]
+  E -->|保留互补父版本，仍有预算| C
+  E -->|搜索结束| F["冻结一个版本，禁止改选"]
+  F --> G{"业务逐题回归、黄金用例、引用检查和可选公开验证"}
+  G -->|未通过| H["保存拒绝原因，保留旧版本"]
+  G -->|通过| I["暂存版本，记录开发经验"]
+  I --> J["显式指定版本运行，随时可切回 v1"]
+  G --> K["单独报告公开测试集成绩"]
+```
 
-经验库记录候选通过发布门禁后，开发集上从失败转为通过的用例。经验包含失败场景、查询步骤、策略改动和逐例证据。程序按当前开发集失败的签名检索，最多注入 4 条，并在报告的 `matched_experience_ids` 记录实际命中。验证集、黄金集和留出集结果留在评测报告。旧版经验文件保留用于审计，新版索引使用含开发集指纹和前后轨迹的记录。
+[自进化引擎](../health_agent/skill_evolution.py)管理版本和验收，[搜索器](../health_agent/skill_search.py)负责提出、组合和比较候选，[策略](../health_agent/skill_policy.py)由[实际证据检索](../health_agent/evidence.py)和[公开回放](../experiments/skill_benchmark/README.md)共同使用。
 
-做经验消融时，把同一父版本、黄金基线和经验快照分别放进两个独立输出目录，固定模型、轮数和候选预算。实验组正常运行，对照组加 `--no-experience`，对照组跳过经验读写。比较提案、首个通过门禁的候选和回放结果。
+- **可修改项**是首轮为空及证据不足时分别采用的补查动作，以及问题词覆盖、定量信息、组间比较、结果描述、统计估计和研究方法六个整数权重。权重限定为 −12 到 12。程序按策略生成 Skill 正文，模型给出的理由只留作审计。
+- **开发反馈**包括业务回放的成功对照与失败样例，以及公开集漏排正例相对第三名的特征差。按差值生成不同步长的权重修改，也可逐项调整。对每个开发集问题比较父子版。保留命中率、成本、分组表现等维度不被其他候选全面超过的版本，最多保留四个，下一代可继承和组合不同父版本的补查动作与排序参数。
+- **固定边界**包括最多两轮检索、直接证据优先、适用范围、逐字引文核验和工具权限。真实 DE 只有在没有直接证据时才补查。公开评测给定一篇论文，首轮不足三条时补查。两者的结果应分别报告。
+
+方案参考 [Microsoft SkillOpt](https://github.com/microsoft/SkillOpt) 的受控编辑和独立验证、[GEPA](https://github.com/gepa-ai/gepa/blob/a1c0d0339aaac1b547448c3b7f0aa7eab63ecc47/src/gepa/strategies/candidate_selector.py) 的多候选保留机制，以及 [EvoSkill](https://github.com/sentient-agi/EvoSkill/blob/36f6f04952293d7054145550c2b9f0b0411bff1c/src/loop/runner.py) 的失败轨迹分析与版本迭代。栖步自行实现适合两轮证据检索的受限策略搜索，不依赖这些仓库的运行环境。
+
+### 运行、加载和回滚
+
+```sh
+python -m health_agent evolve-de --output .skill-evolution
+python -m health_agent --skill-root .skill-evolution --skill-version DE=head eval-de --split test
+python -m health_agent --skill-root .skill-evolution --skill-version DE=head eval-de --split golden
+python -m health_agent --skill-version DE=v1 eval-de --split test
+```
+
+内置合成回放有 12 个场景，按场景分为开发 30、验证 15、留出 15 题。首次回放从 v1 开始，后续从同一目录的 `HEAD.json` 继承。重复运行没有收益时不会覆盖旧版本。命令行加 `--model qwen2.5:1.5b` 可让本机 Ollama 参与提案，模型参数放在 `evolve-de` 前。公开集命令和成绩见[公开评测](../experiments/skill_benchmark/README.md)。
+
+- 业务开发、验证和留出回放必须保住原来已通过的题。另有 12 条已确认黄金用例，基准指纹首次写入 `golden_baseline.json`，之后同时保护冻结基准和当前父版本。修改黄金集需使用单独的输出目录。
+- 候选和命中变化位于 `runs/<run>/candidates/`。搜索后写入 `frozen.json`，再加载公开验证集。验证决定写入 `decision.json` 后才评估公开测试集。每次运行保留 `report.json` 和 `dashboard.json`。工作台读取所配目录最新的 `latest.json`，没有文件时展示内置快照。
+- `HEAD.json` 只决定下一次进化的起点。需要启用已暂存版本时，工作台使用 `--skill-root .skill-evolution --de-version head` 重启，或指定具体的版本号。切回 `--de-version v1` 即可回滚。运行中的对话保持原来的版本。
+- 通过检查且成功推进指针后，只把开发集上的修复与受限策略写入 `experience/`。同一开发数据指纹和失败模式才能复用，提案仍须重测。传 `--no-experience` 可关闭经验读写。指定 `--parent v1` 做历史分支实验时，不会覆盖较新的版本指针。
 
 ## 导入数据并对话
 

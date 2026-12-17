@@ -30,8 +30,45 @@ class WebDemoTest(unittest.TestCase):
         self.assertEqual([item["agent"] for item in replay["details"]["trace"]], ["DS", "DE", "HC"])
         self.assertEqual(replay["details"]["sandbox_analyses"][0]["result"]["paired_days"], 30)
         self.assertNotIn("code", replay["details"]["sandbox_analyses"][0]["attempts"][0])
-        self.assertEqual(report["final"]["test"]["passed"], 15)
-        self.assertTrue(any(item["val_regressions"] > 0 for item in report["candidates"]))
+        self.assertEqual(report["schema"], "skill-evolution/v2")
+        self.assertEqual(report["origin"], "sample")
+        self.assertFalse(report["can_run"])
+        self.assertEqual(report["test"]["before"]["total"], 1046)
+        self.assertTrue(any(p["lost"] for step in report["rounds"] for p in step["candidates"]))
+
+    def test_workbench_local_only_evolution_is_explicit_and_keeps_active_skill(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(WebConfig(evolution_root=root))
+
+            @app.middleware("http")
+            async def set_peer(request, call_next):
+                request.scope["client"] = (request.headers.get("test-peer", "127.0.0.1"), 3000)
+                return await call_next(request)
+
+            uri = "/api/evolution/run"
+            local = "http://127.0.0.1"
+            headers = {"X-Qibu-Evolution": "run", "Origin": local}
+            with TestClient(app, base_url=local) as client:
+                self.assertTrue(client.get("/api/evolution").json()["can_run"])
+                self.assertEqual(client.post(uri).status_code, 403)
+                self.assertEqual(client.post(uri, headers={**headers, "Origin": "https://other.invalid"}).status_code, 403)
+                self.assertEqual(client.post(uri, headers={**headers, "test-peer": "192.0.2.9"}).status_code, 403)
+                with app.state.demo.evolution_lock:
+                    self.assertEqual(client.post(uri, headers=headers).status_code, 409)
+                response = client.post(uri, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                self.assertEqual(data["origin"], "local")
+                self.assertEqual(data["status"], "staged")
+                self.assertEqual(client.get("/api/evolution").json()["version"], data["version"])
+                self.assertEqual(app.state.demo.skills.start().activate("DE").metadata.version, "v1")
+                second = client.post(uri, headers=headers).json()
+                self.assertEqual(second["status"], "unchanged")
+                self.assertEqual(second["parent"], data["version"])
+                self.assertNotIn(str(root), response.text)
+                (root / "latest.json").write_text("{}")
+                self.assertEqual(client.get("/api/evolution").status_code, 409)
 
     def test_streams_actual_ds_events_and_finishes_with_the_turn(self):
         with TestClient(create_app()) as client:

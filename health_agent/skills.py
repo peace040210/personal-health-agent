@@ -2,14 +2,16 @@
 
 import json
 import re
+from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
+
+from .skill_policy import ORDERS as DE_SEARCH_ORDERS, EvidenceSkillPolicy
 
 _PACKAGED = Path(__file__).with_name("skillpacks")
 SKILL_NAMES = {"DS": "data-science", "DE": "domain-expert", "HC": "health-coach"}
 _VERSION = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _REFERENCE = re.compile(r"[a-z0-9][a-z0-9.-]*\.md")
-DE_SEARCH_ORDERS = ("legacy", "metrics-first", "retry-without-timing")
 
 
 @dataclass(frozen=True)
@@ -28,16 +30,21 @@ class SkillEvent:
     resource: str = ""
 
 
-@dataclass(frozen=True)
-class EvidenceSkillPolicy:
-    joint_search_order: str = "legacy"
-
-    @classmethod
-    def parse(cls, value: object) -> "EvidenceSkillPolicy":
-        if (not isinstance(value, dict) or set(value) != {"joint_search_order"}
-                or value["joint_search_order"] not in DE_SEARCH_ORDERS):
-            raise ValueError("DE 策略只接受受控的 joint_search_order 枚举。")
-        return cls(value["joint_search_order"])
+def selected_version(root: Path) -> str:
+    manifest = json.loads((root / "HEAD.json").read_text(encoding="utf-8"))
+    if isinstance(manifest, dict):
+        history, current = manifest.get("history"), manifest.get("current")
+        if (isinstance(current, str) and current != "head" and _VERSION.fullmatch(current)
+                and isinstance(history, list) and history and len(history) == manifest.get("generation")
+                and isinstance(history[-1], dict) and history[-1].get("version") == current):
+            expected = history[-1].get("policy_sha256")
+            if expected:
+                data = json.loads((root / current / "domain-expert/policy.json").read_text(encoding="utf-8"))
+                canonical = json.dumps(EvidenceSkillPolicy.parse(data).export(), sort_keys=True)
+                if sha256(canonical.encode()).hexdigest() != expected:
+                    raise ValueError("暂存策略与 HEAD 校验值不符。")
+            return current
+    raise ValueError("无效的 DE 版本指针。")
 
 
 class SkillRegistry:
@@ -48,7 +55,11 @@ class SkillRegistry:
         self._entries = {}
         for role, name in SKILL_NAMES.items():
             version = versions.get(role, "v1")
-            if not _VERSION.fullmatch(version):
+            if version == "head" and role == "DE":
+                if root is None:
+                    raise ValueError("DE=head 需要指定 --skill-root。")
+                version = selected_version(Path(root))
+            if not isinstance(version, str) or not _VERSION.fullmatch(version):
                 raise ValueError(f"无效的 Skill 版本：{version}")
             directory = Path(root) / version / name if root else _PACKAGED / version / name
             if root and version == "v1" and not directory.exists():

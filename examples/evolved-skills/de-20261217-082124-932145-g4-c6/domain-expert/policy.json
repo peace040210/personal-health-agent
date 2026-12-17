@@ -1,0 +1,13 @@
+{
+  "joint_search_order": "adaptive",
+  "on_empty": "broader",
+  "on_partial": "broader",
+  "weights": [
+    1,
+    1,
+    3,
+    3,
+    4,
+    -2
+  ]
+}
