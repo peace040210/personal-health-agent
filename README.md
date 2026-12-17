@@ -53,6 +53,7 @@ flowchart LR
 
 | 实验 | 结果 | 复现资料 |
 | --- | --- | --- |
+| 十类中文意图路由 | 固定现有 LoRA，在 1,031 条中文开发题上重构前后同题回放，意图准确率由 63.72% 提升至 95.05%，分类器调用由 368 次降至 10 次 | [三组对照、题源与局限](experiments/intent_experiment/README.md#十类中文路由评测) |
 | Qwen3-4B-Instruct-2507 BF16 LoRA | 新场景合成分类由 125/140 提升至 135/140，有效任务派发全对由 22/24 提升至 23/24 | [训练与逐例评测](experiments/intent_experiment/README.md) |
 | DE Skill 离线优化 | 同一固定检索回放下，合成留出集由 10/15 提升至 15/15 | [评测代码与复现方法](docs/guide.md#de-skill-离线自进化) |
 | 用户端浏览器验收 | 6 个场景覆盖追问、改口、确认、会话恢复、缺数据和故障重试 | [验收脚本](scripts/qibu_acceptance.mjs) · [运行步骤](docs/qibu-pilot.md) |
