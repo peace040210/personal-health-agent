@@ -49,8 +49,16 @@ _SYMPTOMS = re.compile(r"症状|诊断|胸痛|胸闷|头晕|呼吸困难|吞咽�
 _HEALTH_OUT_OF_SCOPE = re.compile(r"用药|药量|药物|心率|血压|血糖")
 _UNSUPPORTED = re.compile(r"(?:入睡|起床)时间|几点(?:睡|起)|深睡|深度睡眠|睡眠评分|睡眠效率")
 _PAIR_PROBE = re.compile(r"关联|相关|关系|高步数|低步数|步数高|步数多|步数目标|步数达标|走得[多少]|当晚|同晚|那一晚|记录日")
-_PAIR_SPLIT = re.compile(r"[，,]?\s*(?=顺便|另外|同时|然后|接着|再(?:解释|制定|给|查|复盘))|[，,]\s*(?=不用|不要|别|先别)")
+_PAIR_SPLIT = re.compile(r"[，,]?\s*(?=顺便|另外|同时(?!记录|测量|观察)|然后|接着|再(?:解释|制定|给|查|复盘))|"
+                         r"[，,]\s*(?=不用|不要|别|先别|不查|只(?:查|看|分析|比较|统计))")
 _JOINT_COACH = re.compile(r"(?:给|提出|制定|有什么)[^，,]{0,12}(?:建议|计划)|怎么安排|怎么做")
+_PERSONAL_PAIR = re.compile(r"我的|我(?:这|最近|昨天|今天|上周)|结合.*记录|根据.*记录|这些记录|个人记录")
+_OTHER_NIGHT = re.compile(r"次[日晚夜]|翌[日晚夜]|隔[天日晚夜]|下一?个?[天日晚夜]|第二个?[天日晚夜]|[前后]一[天日晚夜]|"
+                          r"前晚|前夜|明晚|后天|(?:\d+|[一二两三四五六七八九十]+)[天日晚夜]后")
+_OTHER_OUTCOME = re.compile(r"睡眠(?:效率|评分|质量|分期|阶段)|入睡(?:时间|潜伏期)|起床时间|几点睡|"
+                            r"浅睡|快速眼动|夜间清醒|(?<![a-z])REM(?![a-z])", re.I)
+_NO_RESEARCH = re.compile(r"(?:不(?:要|用|需要|允许)?|别|禁止|无需|勿)(?:再)?(?:联网|上网|查(?:询)?(?:论文|文献|研究|证据|资料))|"
+                          r"(?:只|仅)(?:看|查|分析|比较|统计)(?:个人|本地|我(?:的)?|自己|数据|记录)")
 _EXAMPLES = {
     Intent.ANALYZE: ("我上周平均睡了多久", "比较这周和上周的步数", "最近七天的睡眠趋势"),
     Intent.EXPLAIN: ("睡眠平均值怎么算", "为什么少几天记录会影响结论", "这个结果怎么理解"),
@@ -94,6 +102,16 @@ def _metrics(text: str) -> tuple[Metric, ...]:
 
 def _is_paired(text: str) -> bool:
     return len(_metrics(text)) == 2 and bool(_PAIR_PROBE.search(text))
+
+
+def _joint_lookup(text: str) -> bool:
+    """A public question can name both axes without specifying a comparison."""
+    if not (asks_public_evidence(text) or re.search(
+            r"资料|有(?:什么|何)?(?:关系|影响|帮助)|有关吗|影响.{0,12}吗|如何影响|想了解.+影响", text)):
+        return False
+    names = metric_names(text)
+    return (("steps" in names or "计步" in text)
+            and ("sleep_hours" in names or "deep_sleep_hours" in names))
 
 
 def _join_coaching_followups(clauses: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -236,7 +254,11 @@ class Router:
         subject = bool(names or concept or _SUBJECT.search(text))
         definition = bool(concept or subject and (_DEFINITION.search(text) or re.search(r"为什么|解释|想了解.+影响", text)))
         paired = _is_paired(text)
-        public = asks_public_evidence(text) and not _review(text)
+        joint_lookup = self.evidence and _joint_lookup(text)
+        public = (asks_public_evidence(text) or joint_lookup) and not _review(text)
+        if (paired or joint_lookup) and re.search(r"治疗|治愈|治好|治失眠|停药|换药|服药|吃药|药量|剂量", text):
+            return Route(clarification="这个问题适合向专业人士咨询。", unsupported_journeys=(Journey.SYMPTOMS,),
+                         decision=Decision(Kind.UNKNOWN, operation="medical", status=Status.UNCERTAIN))
         if (not paired and not public and _SPORT.search(text) and not _SYMPTOMS.search(text)
                 and re.search(r"配速|公里|千米|[kK][mM]|[cC][mM]|[kK][gG]|体重|训练负荷|卡路里|心率区间|受伤|有伤|疼痛", text)
                 and not re.search(r"查[询查]?|步数目标|睡眠目标", text)):
@@ -363,7 +385,14 @@ class Router:
         elif task.intent is Intent.EXPLAIN:
             arithmetic = _METHOD.search(text)
             personal = re.search(r"我的|这个结果|这些数据|为什么我|好不好|正常吗", text)
-            if (definition or task.evidence_question) and not (arithmetic or personal or _PERSONAL.search(text) or _WINDOW.search(text)):
+            if len(active) == 1 and task.evidence_joint:
+                # One DE call covers both metrics. The public decision still exposes both slots.
+                outcome = ("deep_sleep_hours" if "deep_sleep_hours" in metric_names(task.evidence_question or text)
+                           else Metric.SLEEP.value)
+                decision = Decision(Kind.KNOWLEDGE, (Metric.STEPS.value, outcome), "lookup",
+                                    area=knowledge_area(outcome), source=source)
+            elif (definition or task.evidence_question) and not (
+                    arithmetic or personal or _PERSONAL.search(text) or _WINDOW.search(text)):
                 area = knowledge_area(metric)
                 decision = Decision(Kind.KNOWLEDGE, metrics, "lookup", area=area, source=source)
             else:
@@ -406,10 +435,14 @@ class Router:
         selection = _CONTINUE.fullmatch(message)
         if selection and context.pending_message:
             message = f"{context.pending_message}，指标是{selection[1]}"
+        if self.evidence and _joint_lookup(message):
+            # An appended source request qualifies the preceding question.
+            message = re.sub(r"[？?]\s*(?=(?:有没有|有|能否提供)(?:相关)?(?:论文|研究|证据|文献|资料))", "，", message)
         clauses = [
             (sentence_id, clause.strip())
             for sentence_id, sentence in enumerate(_SENTENCES.split(message))
-            for clause in (_PAIR_SPLIT if _is_paired(sentence) else _SPLIT).split(sentence) if clause.strip()
+            for clause in (_PAIR_SPLIT if _is_paired(sentence) or self.evidence and _joint_lookup(sentence)
+                           else _SPLIT).split(sentence) if clause.strip()
         ]
         if self.evidence:
             clauses = _join_coaching_followups(clauses)
@@ -445,9 +478,22 @@ class Router:
             if _TOPIC_ONLY.fullmatch(clause):
                 clarification = "你想查记录、了解指标含义，还是讨论下一步？"
                 continue
-            paired = _is_paired(clause)
-            public_question = self.evidence and asks_public_evidence(clause) and not _review(clause)
-            personal = bool(_WINDOW.search(clause) or re.search(r"我的|结合.*记录|根据.*记录|这些记录", clause))
+            personal = bool(_WINDOW.search(clause) or _PERSONAL_PAIR.search(clause))
+            review = _review(clause)
+            joint_lookup = self.evidence and not review and _joint_lookup(clause)
+            paired = _is_paired(clause) or joint_lookup
+            if paired and review and re.search(r"睡眠(?:目标|达标)|都达标|各自达标", clause):
+                paired = False
+            if paired and "目标" in clause and (_SIGNALS[Intent.SET_GOAL].search(clause)
+                                              or re.search(r"设(?:个)?(?:步数|睡眠)目标", clause)):
+                tasks.append(Task(Intent.SET_GOAL, Status.UNCERTAIN, index, measured))
+                clarification = "请单独说明要设置的指标、数值和单位。"
+                continue
+            if paired and (_OTHER_NIGHT.search(clause) or _OTHER_OUTCOME.search(clause)):
+                tasks.append(Task(Intent.EXPLAIN, Status.UNCERTAIN, index, measured))
+                clarification = "目前仅支持配对当天步数与当晚的总睡眠时长或深睡时长。"
+                continue
+            public_question = self.evidence and not review and (asks_public_evidence(clause) or joint_lookup)
             concept = local_concept(clause) if self.local_knowledge and not personal and not paired else None
             if _METHOD.search(clause) and not public_question:
                 concept = None
@@ -459,12 +505,14 @@ class Router:
             if unsupported and not (paired or supports_deep_sleep or bedtime_goal or concept or _NEGATION.search(clause)):
                 clarification = "目前可以帮你分析睡眠时长、步数和相应目标。"
                 continue
-            if (concept or (public_question and (measured or last_metrics) and (not paired or not personal))) and not wants_coaching:
-                status = Status.NEGATED if _NEGATION.search(clause) else Status.DEFERRED if conditional else Status.ACTIVE
+            lookup = public_question and (measured or last_metrics) and (not paired or not personal)
+            if (concept or lookup) and not wants_coaching:
+                excluded = _NEGATION.search(clause) or (paired and _NO_RESEARCH.search(message))
+                status = Status.NEGATED if excluded else Status.DEFERRED if conditional else Status.ACTIVE
                 if status is Status.ACTIVE and _BACKGROUND.search(clause) and not _PROMPT.search(clause):
                     status = Status.BACKGROUND
                 metrics = (concept[0],) if concept else measured or last_metrics
-                tasks.append(Task(Intent.EXPLAIN, status, index, metrics[:1] if paired else metrics,
+                tasks.append(Task(Intent.EXPLAIN, status, index, (Metric.SLEEP,) if paired else metrics,
                                   evidence_question=clause, evidence_joint=paired))
                 continue
             if paired:
@@ -479,6 +527,10 @@ class Router:
                     windows = _windows(clause, today) or last_windows
                 except ValueError as error:
                     clarification = str(error)
+                    continue
+                if len(windows) > 1:
+                    tasks.append(Task(Intent.ANALYZE, Status.UNCERTAIN, index, measured))
+                    clarification = "请指定一个连续的时间段，以配对每日步数和当晚睡眠。"
                     continue
                 tasks.append(Task(Intent.ANALYZE, status, index, measured, windows or default_window,
                                   explicit_window=bool(windows), analysis_question=clause,
@@ -583,6 +635,10 @@ class Router:
                     last_windows, last_explicit_window = task.windows, task.explicit_window
                     break
 
+        # A paired data request can explicitly exclude the DE step. The planner
+        # already respects a negated explanation while retaining the DS task.
+        if self.evidence and _NO_RESEARCH.search(message) and any(t.analysis_question for t in tasks):
+            tasks.append(Task(Intent.EXPLAIN, Status.NEGATED, len(clauses), (Metric.SLEEP, Metric.STEPS)))
         if _CANCEL_GOAL.search(message) or "没决定" in message:
             tasks = [replace(task, status=Status.NEGATED)
                      if task.intent is Intent.SET_GOAL and task.status is Status.ACTIVE else task

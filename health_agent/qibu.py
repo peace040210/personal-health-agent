@@ -2,6 +2,7 @@
 
 import json
 import re
+import sqlite3
 from dataclasses import replace
 from datetime import date, timedelta
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 from .domain import BusinessIntent as Kind, Decision, Intent, Metric, Route, Status
 from .evidence import EvidenceResearch, EvidenceScope
 from .intent import _ABS_DATE, _DURATION, _LUNCH, _RECALL_REQUEST, _number
+from .live_skills import LiveSkills
 from .measurements import MeasurementReader, Reply
 from .orchestrator import Orchestrator
 from .skills import SkillRegistry
@@ -175,7 +177,8 @@ def _age_guidance(text: str) -> tuple[str, ...] | None:
 
 class QibuAgent:
     def __init__(self, tools: QibuTools, core: Orchestrator, evidence: EvidenceResearch,
-                 skills: SkillRegistry, lunch_budget: int | None = None):
+                 skills: SkillRegistry, lunch_budget: int | None = None, learning: LiveSkills | None = None):
+        self.learning = learning
         self.tools, self.core, self.evidence, self.skills = tools, core, evidence, skills
         self.lunch_budget = lunch_budget
 
@@ -183,7 +186,28 @@ class QibuAgent:
         state = self.tools.context()
         context = replace(self.tools.store.context(session), recent=self.tools.recent_for_intent(),
                           last_metric=None, pending_message=state.pop("pending_query", None))
+        if self.learning:
+            try:
+                known = self.learning.known_definition(text, self.evidence.knowledge)
+            except (sqlite3.Error, ValueError):
+                known = None
+            if known:
+                self.tools.remember({})
+                return known
+            if self.learning.independent_question(text):
+                state.pop("last_query", None)
+                state.pop("intent_metric", None)
+                context = replace(context, pending_message=None, last_query=None)
         route = self.core.router.plan(text, context, as_of, state=state)
+        if self.learning:
+            try:
+                route, recovered = self.learning.adapt(route, text, self.evidence)
+            except (sqlite3.Error, ValueError):
+                self.learning.note = "未能核实本地资料，保留原处理方式。"
+                recovered = None
+            if recovered:
+                self.tools.remember({})
+                return recovered
         # Re-prompting for explicit confirmation preserves the proposal. Other turns discard it.
         decision = route.decision
         if decision.operation != "repeat_confirmation":
@@ -234,6 +258,8 @@ class QibuAgent:
                 d.intent in {Kind.QUERY, Kind.ANALYZE} or d.comparison):
             return MeasurementReader(self.tools.store).read(d, text)
         if len(active) <= 1 and (d.intent is Kind.KNOWLEDGE or (d.intent is Kind.EXPLAIN and d.area)):
+            if active and active[0].evidence_joint:
+                return self._explain(d, active[0].evidence_question or text, state, joint=True)
             return self._explain(d, text, state)
         # The route is also used for compound requests. No second call to a classifier.
         turn = self.core.run(text, session, as_of, prepared_route=route)
@@ -281,7 +307,7 @@ class QibuAgent:
             "pending_action": {"kind": action, "days": days},
         }
 
-    def _explain(self, decision: Decision, text: str, state: dict) -> tuple[Reply, dict]:
+    def _explain(self, decision: Decision, text: str, state: dict, *, joint: bool = False) -> tuple[Reply, dict]:
         if decision.area == "sleep_by_age":
             lines = _age_guidance(text)
             if lines is None:
@@ -295,10 +321,22 @@ class QibuAgent:
                          ("可以具体说说你想了解的是睡眠时长、睡眠分期还是日常活动。",)), {}
         metric = Metric.STEPS if decision.area == "activity" else Metric.SLEEP
         outcome = "deep_sleep_hours" if decision.area == "sleep_stages" else None
-        scope = EvidenceScope.from_question(metric, text, outcome=outcome)
+        scope = EvidenceScope.from_question(metric, text, joint=joint, outcome=outcome)
         result = self.evidence.run(scope, skill=self.skills.start().activate("DE"))
         if not result.findings:
             return Reply("这轮没有查到可核实的资料", tuple(result.limitations), agents=("DE",)), {}
+        if joint:
+            label = "深睡时长" if scope.outcome == "deep_sleep_hours" else "总睡眠时长"
+            lines, sources = [], []
+            for i, item in enumerate(result.findings, 1):
+                fit = {"direct": "直接匹配", "context": "背景资料", "population": "群体统计"}[item.fit]
+                title = f"{item.title} · {item.section}" if item.section else item.title
+                sources.append({"title": f"[{i}] {title}", "url": item.url})
+                lines.append(f"[{i}] {fit}（{item.source}）「{item.quote}」")
+                if item.scope_notes:
+                    lines.append("，".join(item.scope_notes))
+            return Reply(f"每日步数与当晚{label}", (*lines, *result.limitations),
+                         agents=("DE",), sources=tuple(sources)), {}
         return Reply("健康资料", tuple(item.quote for item in result.findings if item.quote),
                      agents=("DE",), sources=tuple(
                          {"title": f"{item.title} · {item.section}" if item.section else item.title, "url": item.url}

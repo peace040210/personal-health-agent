@@ -53,13 +53,38 @@ async function check(name, run, { prepare } = {}) {
 }
 
 const cases = [
+  ['纠正指标、换会话换日期、核实术语和撤销', async page => {
+    const failed = await chat(page, '昨天的步子是多少')
+    assert.ok(failed.repair)
+    const confirm = page.waitForResponse(r => r.url().endsWith('/api/qibu/repair'))
+    await lastReply(page).locator('[data-repair-metric="steps"]').click()
+    assert.equal((await confirm).status(), 200)
+    await lastReply(page).getByText('全天步数 6,803 步', { exact: true }).waitFor()
+    await newConversation(page)
+    const next = await chat(page, '前天的步子是多少')
+    assert.equal(next.title, '全天步数 8,782 步')
+    assert.equal(next.understanding, 'personal_skill')
+    assert.match((await chat(page, '什么是 SE')).learning_note, /学会/)
+    assert.match((await chat(page, 'sleep efficiency 是什么意思')).learning_note, /命中/)
+    await page.locator('#learning-panel summary').click()
+    await page.locator('#learning-record').getByText(/失败 2 次/).waitFor()
+    await page.locator('#learning-rollback').click()
+    await page.getByRole('button', { name: '恢复学习' }).waitFor()
+    await newConversation(page)
+    assert.equal((await chat(page, '什么是 SE')).intent, 'unknown')
+    assert.equal((await chat(page, '昨天的步子是多少')).title, '全天步数 6,803 步')
+    assert.deepEqual((await snapshot(page)).actions, [])
+  }],
   ['问睡眠、补日期、刷新追问、改查前晚', async page => {
     const question = '帮我瞅一眼我睡了多久'
     assert.match((await chat(page, question)).title, /哪一天/)
     const night = await chat(page, '就昨晚吧')
     assert.match(night.title, /当晚睡眠/)
     assert.match(night.lines[0], /2024-12-14/)
-    assert.equal(night.understanding, 'model')
+    assert.equal(night.intent, 'query')
+    assert.deepEqual(night.decision.metrics, ['sleep_hours'])
+    assert.deepEqual(night.decision.windows, [{ start: '2024-12-14', end: '2024-12-14' }])
+    assert.equal(night.understanding, night.decision.source)
     const id = await select(page).inputValue()
     await page.reload()
     await ready(page)

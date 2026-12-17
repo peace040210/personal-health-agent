@@ -27,7 +27,7 @@ export function createAgentClient() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: id, ...data }),
         signal,
-      } : { signal })
+      } : { signal, cache: 'no-store' })
     } catch (error) {
       if (error.name === 'TimeoutError') throw new Error('这次请求等待超时。你可以再试一次。')
       throw new Error('后端暂时连不上。你可以再试一次。')
@@ -47,6 +47,9 @@ export function createAgentClient() {
     newConversation: () => request('conversations', {}),
     read: () => request('session?session_id=' + encodeURIComponent(id)),
     chat: (message, turnId) => request('chat', { message, turn_id: turnId }),
+    learning: () => request('learning?session_id=' + encodeURIComponent(id)),
+    changeLearning: (operation, version) => request('learning', { operation, version }),
+    repair: (turnId, metric) => request('repair', { turn_id: turnId, metric }),
     change: (action, operation, day) => request('actions', { action_id: action, operation, day }),
     memory: (operation, draft) => request('memory', { operation, draft_id: draft }),
   }

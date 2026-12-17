@@ -324,6 +324,14 @@ def _excerpt(doc: EvidenceDocument, scope: EvidenceScope) -> str:
     return sentence[:end] + "…" if end < len(sentence) else sentence
 
 
+@dataclass(frozen=True)
+class JointTrace:
+    scope: EvidenceScope
+    attempts: tuple[tuple[Search, tuple[EvidenceDocument, ...]], ...]
+    available: bool
+    direct: bool
+
+
 class EvidenceResearch:
     def __init__(self, sources: EvidenceSources, model: WorkflowModel | None = None,
                  knowledge: KnowledgeBase | None = None, *, trace: Callable[[dict], None] | None = None):
@@ -331,6 +339,8 @@ class EvidenceResearch:
         self.model = model
         self.knowledge = knowledge
         self.trace = trace
+        # Only the Qibu request opts in. No replay, workbench or CLI learns from its own output.
+        self.observe_joint: Callable[[JointTrace], tuple[Finding, ...]] | None = None
 
     def _choose(self, scope: EvidenceScope, searches: tuple[Search, ...], gap: str, skill: ActiveSkill | None,
                 *, ordered: bool = False) -> tuple[Search, bool]:
@@ -463,6 +473,7 @@ class EvidenceResearch:
                                                          len(matches), result.mode))
                     if matches:
                         gap = "Local knowledge contains contextual passages; check recent or directly matching evidence if required."
+            attempts = []
             use_online = not documents or scope.joint or scope.fresh
             for round_number, searches in enumerate((initial, followup) if use_online else (), 1):
                 if round_number == 2 and policy.joint_search_order == "adaptive":
@@ -474,6 +485,8 @@ class EvidenceResearch:
                                                ordered=scope.joint and policy.joint_search_order != "legacy")
                 used_model |= planned
                 docs = self._investigate(choice, round_number, investigations)
+                if self.observe_joint and scope.joint:
+                    attempts.append((choice, docs))
                 for doc in docs:
                     documents.setdefault(doc.url, doc)
                 fits = [_fit(scope, doc) for doc in documents.values() if doc.source != LOCAL_KNOWLEDGE]
@@ -484,6 +497,14 @@ class EvidenceResearch:
             findings, examined = self._examine(scope, documents, skill)
             used_model |= examined
             if scope.joint:
+                if self.observe_joint and not scope.population:
+                    recovered = self.observe_joint(JointTrace(
+                        scope, tuple(attempts),
+                        all(i.status != "unavailable" for i in investigations if i.round > 0),
+                        any(f.fit == "direct" for f in findings),
+                    ))
+                    if recovered:
+                        findings = (*recovered, *findings)[:3]
                 measurement = "深睡时长" if scope.outcome == "deep_sleep_hours" else "总睡眠时长"
                 if scope.alignment == "day":
                     limitations.append("个人数据按记录日配对。请先确认记录日与入睡日一致，再与当晚睡眠的研究比较。")

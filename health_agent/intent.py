@@ -136,14 +136,14 @@ def control(text: str, state: dict) -> Decision | None:
     if action and (minutes and re.search(r"已经|刚刚|刚才|刚睡|过了", text) or
                    action == "nap" and re.search(r"昨天|记录|睡了|多久", text)):
         return Decision(Kind.MANAGE, operation="acknowledge", status=Status.BACKGROUND, action=action)
-    request = re.search(r"打算|准备|安排|加入|待会|计划表|想(?:去)?(?:午休|午睡|散步|休息)", text)
+    request = re.search(r"打算|准备|安排|排个(?=一周|七天|每天)|加入|待会|计划表|想(?:去)?(?:午休|午睡|散步|休息)", text)
     timed_action = minutes and re.search(r"(?:今天|今日|中午|午饭后|每天|每周|明天)|^(?:午休|午睡|散步|休息)", text)
     wants_action = (action and (timed_action or request)
                     and not re.search(r"数据|记录|我昨天|睡了|走了|多久|多少|几步|步数|达标|建议|改善|训练|损伤|受伤|膝盖|"
                                       r"怎么|如何|怎样|为什么|方法|方案|好处|目标|偏好|记住|保存|[？?]|工作日.{0,6}只有", text))
     cancelled = bool(_NEGATION.search(text) or "取消" in text)
     revision = pending and not metric_names(text) and (
-        re.fullmatch(r"(?:那就|还是)?(?:改成|改为|调整为|换成|就|只要|只需|缩短到)?\s*(?:" + _DURATION +
+        re.fullmatch(r"(?:那就|还是)?(?:改成|改为|调整为|换成|就|只要|只需|缩短到)?(?:每天)?\s*(?:" + _DURATION +
                      r"|半个?小时|一刻钟)(?:好了)?[吧。！! ]*", text) or
         cancelled and re.search(r"安排|行动|午休|散步|取消|不[想要]了", text))
     if wants_action and re.search(r"朋友|同事|别人|她|他们|家人|取消记忆", text):

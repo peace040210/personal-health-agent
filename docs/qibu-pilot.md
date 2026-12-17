@@ -2,12 +2,11 @@
 
 ## 自动验收
 
-测试使用合成记录和独立的浏览器会话。启动临时 FastAPI 实例，使用单独的 SQLite 目录。将 `QIBU_MODEL_ENV` 设为本机已有的 DeepSeek 配置文件路径。
+测试使用合成记录和独立的浏览器会话。启动临时 FastAPI 实例，使用单独的 SQLite 目录。默认不需要云端模型。
 
 ```sh
 python -m pip install ".[web,test,mcp]"
 python -m health_agent.web --port 8876 --qibu-home \
-  --deepseek-env "$QIBU_MODEL_ENV" \
   --qibu-data-dir "$(mktemp -d)"
 ```
 
@@ -21,7 +20,7 @@ python -m unittest discover -s tests
 node --test user-web/tests/health.test.mjs
 ```
 
-浏览器检查覆盖缺项追问、修改日期和计划周期、确认和打卡、刷新后续聊、无记录、跨会话记忆，以及断连、503 和提交成功后响应丢失。Python 回归会额外模拟模型无响应，核对降级后仍遵守查询日期。
+浏览器检查覆盖个人说法纠正、跨会话重算、术语核验、撤销与暂停、缺项追问、修改日期和计划周期、确认和打卡、刷新后续聊、无记录、跨会话记忆，以及断连、503 和提交成功后响应丢失。Python 回归会额外模拟模型无响应，核对降级后仍遵守查询日期。
 
 ## 人工试用
 
