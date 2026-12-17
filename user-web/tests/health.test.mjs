@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { createHealthData } from '../dist/health.mjs'
+import { createAgentClient } from '../dist/agent-client.mjs'
+import { learningRecord, learningReply, repairExpired } from '../dist/learning.mjs'
 
 const dataset = JSON.parse(readFileSync(new URL('../dist/data.json', import.meta.url)))
 const health = createHealthData(dataset)
@@ -100,4 +102,68 @@ test('a draft action can be clarified or revised and is never proposed for anoth
   assert.equal(health.reply('明天想午休十分钟', 7, context).todayAction, undefined)
   assert.equal(health.reply('我今天已经午休了十分钟', 7).todayAction, undefined)
   assert.equal(health.reply('昨天午休了几分钟', 7).title, '这里没有单独的午休记录')
+})
+
+test('learning reads and writes use the selected conversation and the displayed version', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    calls.push([path, options.body ? JSON.parse(options.body) : options.cache])
+    return Response.json({ ok: true })
+  })
+  const client = createAgentClient()
+  const first = client.current()
+  await client.learning()
+  await client.changeLearning('pause', 0)
+  const second = crypto.randomUUID()
+  client.select(second)
+  await client.changeLearning('resume', 2)
+  await client.changeLearning('rollback', 3)
+  const turn = crypto.randomUUID()
+  await client.repair(turn, 'steps')
+  assert.deepEqual(calls, [
+    ['/api/qibu/learning?session_id=' + first, 'no-store'],
+    ['/api/qibu/learning', { session_id: first, operation: 'pause', version: 0 }],
+    ['/api/qibu/learning', { session_id: second, operation: 'resume', version: 2 }],
+    ['/api/qibu/learning', { session_id: second, operation: 'rollback', version: 3 }],
+    ['/api/qibu/repair', { session_id: second, turn_id: turn, metric: 'steps' }],
+  ])
+})
+
+test('a stale correction preserves the server explanation for the user', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ detail: '该回复已处理。' }, { status: 409 }))
+  await assert.rejects(createAgentClient().repair(crypto.randomUUID(), 'steps'),
+    { status: 409, message: '该回复已处理。' })
+})
+
+test('paused learning still lists current rules and the five latest events as text', () => {
+  const state = { enabled: false, version: 2, failures: 3, rules: ['“<步>”指步数'],
+    recent: Array.from({ length: 6 }, (_, i) => ({ summary: '记录' + i, at: '2026-12-17T0' + i + ':00:00Z' })) }
+  const html = learningRecord(state)
+  assert.match(html, /已暂停.*v2.*失败 3 次/)
+  assert.match(html, /“&lt;步&gt;”指步数/)
+  assert.match(html, /记录5.*记录4.*记录3.*记录2.*记录1/)
+  assert.doesNotMatch(html, /记录0/)
+  assert.match(learningRecord({ enabled: true, version: 0, failures: 0, rules: [], recent: [] }),
+    /学习中.*v0.*失败 0 次.*还没有学会新规则/)
+})
+
+test('only the latest failed reply offers repair and old notes are labelled as historical', () => {
+  const reply = { learning_note: '处理 <提示>', repair: {
+    turn_id: crypto.randomUUID(), options: [{ metric: 'steps', label: '步数' }, { metric: 'sleep', label: '<睡眠>' }],
+  } }
+  const offered = learningReply(reply, { historical: true })
+  assert.match(offered, /历史提示.*处理 &lt;提示&gt;/)
+  assert.ok(offered.includes('data-turn-id="' + reply.repair.turn_id + '"'))
+  assert.match(offered, /data-repair-metric="steps".*步数.*&lt;睡眠&gt;/)
+  assert.doesNotMatch(learningReply(reply, { historical: true, latest: false }), /data-repair-metric/)
+  assert.doesNotMatch(learningReply({ learning_note: '已按步数重新计算' }), /data-repair-metric|历史提示/)
+  assert.equal(learningReply({}), '')
+})
+
+test('a previous offer stays expired after resuming learning or changing the reference date', () => {
+  const offer = { version: '0', asOf: '2024-12-15' }
+  assert.equal(repairExpired(offer, { version: 0 }, '2024-12-15'), false)
+  assert.equal(repairExpired(offer, { version: 2 }, '2024-12-15'), true)
+  assert.equal(repairExpired(offer, { version: 0 }, '2024-12-16'), true)
+  assert.equal(repairExpired({}, { version: 1 }, '2024-12-15'), false)
 })

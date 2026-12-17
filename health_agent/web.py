@@ -31,6 +31,8 @@ from .ds_sandbox import PythonSandbox
 from .evidence import EvidenceResearch
 from .evidence_sources import EvidenceSources, SourceUnavailable
 from .knowledge import KnowledgeBase
+from .live_skills import LearningConflict, LiveSkills, SkillLedger
+from .measurements import MeasurementReader
 from .mlx_intent import MlxIntent
 from .model import DeepSeekWorkflow, IntentModel, Ollama, ToolModel, WorkflowModel
 from .orchestrator import Orchestrator, RunProgress
@@ -81,6 +83,20 @@ class ChatRequest(BaseModel):
 
 class QibuChatRequest(ChatRequest):
     turn_id: UUID | None = None
+
+
+class LearningRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: UUID
+    operation: Literal["pause", "resume", "rollback"]
+    version: int = Field(ge=0, strict=True)
+
+
+class RepairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: UUID
+    turn_id: UUID
+    metric: str = Field(min_length=1, max_length=32)
 
 
 class QibuActionRequest(BaseModel):
@@ -202,13 +218,13 @@ class DemoRuntime:
                     _LOGGER.warning("无法写入本地 RAG 调试记录")
         return EvidenceResearch(self.sources, self.config.model, self.knowledge, trace=trace)
 
-    def core(self, store: Store, evidence: EvidenceResearch | None = None) -> Orchestrator:
+    def core(self, store: Store, evidence: EvidenceResearch | None = None, skills: SkillRegistry | None = None) -> Orchestrator:
         model = self.config.model
         return Orchestrator(
             store, workflow_model=model, ds_model=model, tool_model=self.config.tool_model,
             intent_model=self.config.intent_model,
             evidence=evidence or EvidenceResearch(self.sources, model, self.knowledge),
-            coach_loop=True, skills=self.skills,
+            coach_loop=True, skills=skills or self.skills,
         )
 
     def chat(self, session: UUID, message: str, on_progress: Callable[[RunProgress], None] | None = None) -> dict:
@@ -389,13 +405,43 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                     "actions": tools.actions(day), "history": tools.history(day, runtime.memory.draft_status(owner)),
                     "memory": runtime.memory.get(owner)}
 
+    @app.get("/api/qibu/learning")
+    def qibu_learning(session_id: UUID, request: Request):
+        runtime, owner = owned(request, session_id, create=False)
+        with runtime.session_store(session_id, qibu=True) as store, store.db:
+            ledger = SkillLedger(store.db, runtime.memory, owner)
+            store.db.execute("BEGIN")
+            return ledger.status()
+
+    @app.post("/api/qibu/learning")
+    def qibu_learning_change(body: LearningRequest, request: Request):
+        runtime, owner = owned(request, body.session_id, create=False)
+        with runtime.session_store(body.session_id, qibu=True) as store:
+            ledger = SkillLedger(store.db, runtime.memory, owner)
+            try:
+                return ledger.change(body.operation, body.version)
+            except LearningConflict as error:
+                raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/qibu/repair")
+    def qibu_repair(body: RepairRequest, request: Request):
+        runtime, owner = owned(request, body.session_id, create=False)
+        with runtime.session_store(body.session_id, qibu=True) as store:
+            QibuTools(store)
+            ledger = SkillLedger(store.db, runtime.memory, owner)
+            learning = LiveSkills(ledger, runtime.skills, MeasurementReader(store), runtime.as_of)
+            try:
+                return learning.repair(str(body.turn_id), body.metric, jsonable_encoder)
+            except LearningConflict as error:
+                raise HTTPException(409, str(error)) from error
+
     @app.post("/api/qibu/chat")
     def qibu_chat(body: QibuChatRequest, request: Request):
         runtime, owner = owned(request, body.session_id)
         with runtime.session_store(body.session_id, qibu=True) as store:
             tools = QibuTools(store)
             day = today()
-            turn_id = str(body.turn_id) if body.turn_id else None
+            turn_id = str(body.turn_id or uuid4())
             try:
                 previous = tools.previous_reply(body.message, turn_id)
             except ActionConflict as error:
@@ -404,15 +450,26 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                 result = tools.reply_state(previous, day, runtime.memory.draft_status(owner))
                 return {**result, "pending_draft_id": tools.current_draft_id(day)}
             remembered = runtime.memory.get(owner)
-            evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
-            agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills,
-                              (remembered or {}).get("minutes"))
+            ledger = SkillLedger(store.db, runtime.memory, owner)
+            learning = LiveSkills(ledger, runtime.skills, MeasurementReader(store), runtime.as_of)
+            evidence = runtime.research(channel="qibu", request_id=turn_id)
+            if config.online_evidence:
+                evidence.observe_joint = lambda trace: learning.examine(trace, evidence.sources)
+            agent = QibuAgent(tools, runtime.core(store, evidence, learning.skills), evidence, learning.skills,
+                              (remembered or {}).get("minutes"), learning=learning)
             reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
             if reply.decision.intent is BusinessIntent.MEMORY:
                 draft = runtime.memory.propose(owner, body.session_id, reply.decision.minutes)
                 reply = replace(reply, memory_draft=draft)
             result = jsonable_encoder(reply)
-            tools.record(body.message, result, turn_id)
+            try:
+                with ledger.write() if learning.failure or learning.rule else store.db:
+                    learning.save(turn_id, result)
+                    tools.record(body.message, result, turn_id)
+            except LearningConflict as error:
+                result.pop("repair", None)
+                result["learning_note"] = str(error)
+                tools.record(body.message, result, turn_id)
             runtime.memory.touch(owner, body.session_id, body.message)
             return {**result, "pending_draft_id": tools.current_draft_id(day)}
 

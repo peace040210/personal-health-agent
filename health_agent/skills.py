@@ -2,6 +2,7 @@
 
 import json
 import re
+from copy import copy
 from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,7 @@ class SkillRegistry:
         versions = versions or {}
         if set(versions) - SKILL_NAMES.keys():
             raise ValueError("Skill 角色需要是 DS、DE 或 HC。")
+        self._policy: EvidenceSkillPolicy | None = None
         self._entries = {}
         for role, name in SKILL_NAMES.items():
             version = versions.get(role, "v1")
@@ -87,6 +89,12 @@ class SkillRegistry:
     def metadata(self) -> tuple[SkillMetadata, ...]:
         return tuple(entry[0] for entry in self._entries.values())
 
+    def with_policy(self, policy: EvidenceSkillPolicy) -> "SkillRegistry":
+        """Create a request-local DE overlay without modifying the shared registry or any files."""
+        registry = copy(self)
+        registry._policy = EvidenceSkillPolicy.parse(policy.export())
+        return registry
+
     def start(self) -> "SkillSession":
         return SkillSession(self)
 
@@ -106,12 +114,15 @@ class SkillSession:
             if not body or len(body) > 12_000:
                 raise ValueError(f"Skill 正文为空或超出长度：{path}")
             self.events.append(SkillEvent("activate", role, metadata.version, "SKILL.md"))
-            self._active[role] = ActiveSkill(metadata, body, path.parent, self.events)
+            self._active[role] = ActiveSkill(metadata, body, path.parent, self.events,
+                                             self.registry._policy if role == "DE" else None)
         return self._active[role]
 
 
 class ActiveSkill:
-    def __init__(self, metadata: SkillMetadata, body: str, directory: Path, events: list[SkillEvent]):
+    def __init__(self, metadata: SkillMetadata, body: str, directory: Path, events: list[SkillEvent],
+                 policy: EvidenceSkillPolicy | None = None):
+        self._policy = policy
         self.metadata = metadata
         self.body = body
         self._directory = directory.resolve()
@@ -139,7 +150,7 @@ class ActiveSkill:
     def evidence_policy(self) -> EvidenceSkillPolicy:
         if self.metadata.role != "DE":
             raise ValueError("只有 DE Skill 可以加载证据策略。")
-        return EvidenceSkillPolicy.parse(json.loads(self._read("policy.json")))
+        return self._policy or EvidenceSkillPolicy.parse(json.loads(self._read("policy.json")))
 
     def prompt(self, base: str, *, reference: str | None = None) -> str:
         prompt = f"{base}\n\n# {self.metadata.name}\n{self.body}"

@@ -32,6 +32,19 @@ class QibuMemory:
                     updated TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS conversation_owner ON conversation(owner, updated);
+                CREATE TABLE IF NOT EXISTS learning_state (
+                    owner TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1, failures INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS learning_rule (
+                    owner TEXT NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL,
+                    signature TEXT NOT NULL, value TEXT NOT NULL, label TEXT NOT NULL,
+                    PRIMARY KEY (owner, version), UNIQUE (owner, kind, signature)
+                );
+                CREATE TABLE IF NOT EXISTS learning_event (
+                    id INTEGER PRIMARY KEY, owner TEXT NOT NULL, summary TEXT NOT NULL, at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS learning_recent ON learning_event(owner, id);
                 CREATE TABLE IF NOT EXISTS memory_draft (
                     id TEXT PRIMARY KEY, owner TEXT NOT NULL, session TEXT NOT NULL,
                     minutes INTEGER NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL

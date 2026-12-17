@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#f7f9f5">
   <title>栖步 · 日常健康助手</title>
   <link rel="canonical" href="https://qibu-health-assistant.rollingdot8.chatgpt.site/">
-  <link rel="stylesheet" href="./styles.css?v=6">
-  <script type="module" src="./app.js?v=9"></script>
+  <link rel="stylesheet" href="./styles.css?v=7">
+  <script type="module" src="./app.js?v=10"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -89,14 +89,29 @@
           <section class="panel chat-panel" aria-label="健康助手会话">
             <div class="chat-head"><span class="assistant-icon"><svg><use href="#spark"/></svg></span><div><strong>栖步助手</strong><small id="chat-mode">查样例记录、了解睡眠、安排今天或本周的行动</small></div></div>
             <div id="conversation-controls" class="conversation-controls" hidden>
-              <label for="conversation-list">会话</label>
-              <select id="conversation-list"></select>
-              <button id="new-conversation" type="button" class="button secondary">新会话</button>
-              <details id="memory-panel">
+              <div class="conversation-picker">
+                <label for="conversation-list">会话</label>
+                <select id="conversation-list"></select>
+                <button id="new-conversation" type="button" class="button secondary">新会话</button>
+              </div>
+              <details id="memory-panel" name="chat-settings">
                 <summary>我的记忆</summary>
                 <p id="memory-value"></p>
                 <button id="forget-memory" type="button" class="button secondary" hidden>忘记这条记忆</button>
                 <p id="memory-status" class="fine-print" role="status"></p>
+              </details>
+              <details id="learning-panel" name="chat-settings">
+                <summary>学习记录<span id="learning-badge"></span></summary>
+                <p class="fine-print">规则保存在本机，仅对本浏览器生效。启用在线检索后，查不到直接证据时可能多查一次 PubMed。暂停后保留已学规则，不会改动你的行动目标。</p>
+                <div id="learning-content" hidden>
+                  <div id="learning-record"></div>
+                  <div class="learning-actions">
+                    <button id="learning-toggle" type="button" class="button secondary"></button>
+                    <button id="learning-rollback" type="button" class="button remove-action">撤销最近一次并暂停</button>
+                  </div>
+                </div>
+                <p id="learning-status" class="fine-print" role="status"></p>
+                <button id="learning-retry" type="button" class="button secondary" hidden>重试加载学习记录</button>
               </details>
             </div>
             <div id="messages" class="messages" role="log" aria-live="polite">

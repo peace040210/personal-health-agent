@@ -1,13 +1,11 @@
 import { average, createHealthData, dayLabel, duration } from './health.mjs?v=4'
 import { actionLabels } from './today-action.mjs'
-import { createAgentClient } from './agent-client.mjs?v=7'
+import { createAgentClient } from './agent-client.mjs?v=8'
+import { escapeHTML as escape, learningRecord, learningReply, repairExpired } from './learning.mjs'
 
 const $ = id => document.getElementById(id)
 const number = new Intl.NumberFormat('zh-CN')
 const icon = name => '<svg aria-hidden="true"><use href="#' + name + '"></use></svg>'
-const escape = value => String(value).replace(/[&<>"']/g, char => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-})[char])
 const pages = { overview: '健康概览', chat: '问健康助手', plan: '我的计划' }
 let health
 let range = 7
@@ -21,6 +19,9 @@ let agentState
 let sending = false
 let switching = false
 let writing = false
+let learning
+let readingLearning = false
+let learningRequest = 0
 let retryTurn
 const greeting = $('messages').innerHTML
 
@@ -29,6 +30,18 @@ function setBusy() {
   $('chat-form').querySelector('button').disabled = busy
   $('new-conversation').disabled = busy
   $('conversation-list').disabled = busy
+  $('learning-toggle').disabled = busy || readingLearning || !learning
+  $('learning-rollback').disabled = busy || readingLearning || !learning?.can_rollback
+  $('learning-retry').disabled = busy || readingLearning
+  const offer = $('messages').querySelector('.repair-offer')
+  if (offer) {
+    const expired = learning?.enabled && repairExpired(offer.dataset, learning, agentState?.as_of)
+    const reveal = offer.hidden && learning?.enabled && !expired
+    offer.hidden = !learning?.enabled || expired
+    offer.nextElementSibling.hidden = !expired
+    offer.querySelectorAll('button').forEach(button => { button.disabled = busy || readingLearning })
+    if (reveal) $('messages').scrollTop = $('messages').scrollHeight
+  }
 }
 
 function activePage() {
@@ -166,12 +179,19 @@ async function ask(question) {
       offer.textContent = '已由新的记忆提议替代'
     })
   }
+  if (agent) {
+    markHistoricalNotes()
+    messages.querySelectorAll('.repair-offer, .repair-expired').forEach(node => node.remove())
+  }
   messages.insertAdjacentHTML('beforeend', assistantBubble(result))
   messages.scrollTop = messages.scrollHeight
-  if (agent) void refreshConversationList().catch(() => {})
+  if (agent) {
+    void refreshLearning()
+    void refreshConversationList().catch(() => {})
+  }
 }
 
-function assistantBubble(result) {
+function assistantBubble(result, options) {
   const link = result.link ? '<a href="' + escape(result.link.url) + '" target="_blank" rel="noreferrer">' + escape(result.link.name) + '</a>' : ''
   const sources = (result.sources ?? []).filter(item => item.url.startsWith('https://')).map(item =>
     '<p><a href="' + escape(item.url) + '" target="_blank" rel="noreferrer">' + escape(item.title) + '</a></p>').join('')
@@ -200,7 +220,104 @@ function assistantBubble(result) {
     (result.understanding === 'intent_model' ? '<p class="fine-print">本机意图识别 · ' +
       escape(agentState?.intent_labels?.[result.decision?.intent ?? result.intent] ?? '需要澄清') + '</p>' : '') +
     (result.understanding === 'fallback' ? '<p class="fine-print">语言模型未返回可用结果，本次使用基础规则。</p>' : '') +
-    link + sources + action + addToday + confirm + memory + '</div>'
+    link + sources + action + addToday + confirm + memory + (agent ? learningReply(result, options) : '') + '</div>'
+}
+
+function markHistoricalNotes() {
+  $('messages').querySelectorAll('.learning-note span:empty').forEach(label => { label.textContent = '历史提示 · ' })
+}
+
+function renderHistory(history) {
+  const messages = $('messages')
+  messages.innerHTML = greeting + history.map((row, index) => userBubble(row.message) +
+    assistantBubble(row.reply, { historical: true, latest: index === history.length - 1 })).join('')
+  messages.scrollTop = messages.scrollHeight
+}
+
+function renderLearning(state, status = '') {
+  learning = state
+  $('learning-badge').textContent = !state ? ' · 暂不可用' : state.enabled ? '' : ' · 已暂停'
+  $('learning-content').hidden = !state
+  $('learning-record').innerHTML = state ? learningRecord(state) : ''
+  $('learning-toggle').textContent = state?.enabled ? '暂停学习' : '恢复学习'
+  $('learning-retry').hidden = !!state
+  $('learning-status').textContent = status
+}
+
+async function refreshLearning(status = '') {
+  // Chat and session changes may finish while a previous read is still pending.
+  const request = ++learningRequest
+  readingLearning = true
+  $('learning-status').textContent = '正在读取学习记录…'
+  setBusy()
+  try {
+    const state = await agent.learning()
+    if (request === learningRequest) renderLearning(state, status)
+  } catch (error) {
+    if (request === learningRequest) renderLearning(null, status || error.message)
+  } finally {
+    if (request === learningRequest) {
+      readingLearning = false
+      setBusy()
+    }
+  }
+}
+
+async function changeLearning(operation) {
+  if (!agent || !learning || sending || switching || writing || readingLearning) return
+  if (operation === 'rollback' && !learning.can_rollback) return
+  writing = true
+  setBusy()
+  $('learning-status').textContent = '正在更新…'
+  try {
+    const state = await agent.changeLearning(operation, learning.version)
+    markHistoricalNotes()
+    renderLearning(state, operation === 'rollback' ? '已撤销最近一次学习并暂停。' :
+      state.enabled ? '已恢复学习。' : '已暂停学习，已学规则仍然生效。')
+  } catch (error) {
+    await refreshLearning(error.message)
+  } finally {
+    writing = false
+    setBusy()
+  }
+}
+
+async function repairReply(button) {
+  if (!agent || !learning?.enabled || sending || switching || writing || readingLearning) return
+  const offer = button.closest('.repair-offer')
+  if (!offer || offer.hidden) return
+  writing = true
+  setBusy()
+  $('chat-status').textContent = '正在按所选指标重新计算…'
+  try {
+    const result = await agent.repair(offer.dataset.turnId, button.dataset.repairMetric)
+    const historical = !result.learning.enabled ||
+      (offer.dataset.version && Number(offer.dataset.version) + 1 !== result.learning.version)
+    offer.closest('.bubble').outerHTML = assistantBubble(result.reply, { latest: false, historical })
+    renderLearning(result.learning)
+    $('chat-status').textContent = ''
+    $('messages').scrollTop = $('messages').scrollHeight
+  } catch (error) {
+    $('chat-status').textContent = error.message
+    // A timeout or a second tab can leave this turn already corrected on the server.
+    if (!error.status || error.status === 409 || error.status === 404) {
+      try {
+        agentState = await agent.read()
+        renderHistory(agentState.history)
+        renderMemory()
+        if (!error.status && agentState.history.at(-1)?.reply.repair?.turn_id !== offer.dataset.turnId) {
+          $('chat-status').textContent = '请求中断，已同步最新会话。请以最近的回复为准。'
+        }
+      } catch {
+        offer.remove()
+        $('chat-status').textContent += ' 请刷新页面核对最新回复。'
+      }
+    }
+    await refreshLearning()
+  } finally {
+    writing = false
+    setBusy()
+  }
 }
 
 function renderMemory() {
@@ -238,9 +355,8 @@ async function loadConversation(next, fresh = false) {
     }
     agentState = state
     retryTurn = undefined
-    const messages = $('messages')
-    messages.innerHTML = greeting + state.history.map(row => userBubble(row.message) + assistantBubble(row.reply)).join('')
-    messages.scrollTop = messages.scrollHeight
+    renderHistory(state.history)
+    void refreshLearning()
     $('question').value = ''
     renderMemory()
     $('memory-status').textContent = ''
@@ -484,6 +600,18 @@ $('new-conversation').addEventListener('click', () => { if (agent) void loadConv
 $('retry-conversation').addEventListener('click', () => { if (agent) void loadConversation() })
 $('conversation-list').addEventListener('change', event => { if (agent) void loadConversation(event.target.value) })
 $('forget-memory').addEventListener('click', event => { if (agent) void changeMemory(event.currentTarget, 'forget') })
+$('learning-panel').addEventListener('toggle', event => {
+  if (event.currentTarget.open && agent && agentState && !switching && !sending && !writing && !readingLearning) {
+    void refreshLearning()
+  }
+})
+$('learning-toggle').addEventListener('click', event => {
+  if (event.detail <= 1) void changeLearning(learning?.enabled ? 'pause' : 'resume')
+})
+$('learning-rollback').addEventListener('click', event => {
+  if (event.detail <= 1) void changeLearning('rollback')
+})
+$('learning-retry').addEventListener('click', () => { if (agent && agentState) void refreshLearning() })
 
 $('plan-form').addEventListener('submit', event => {
   event.preventDefault()
@@ -516,6 +644,7 @@ document.addEventListener('click', event => {
   if (agent && button.dataset.agentCheck) void changeAgentAction(button, button.dataset.agentCheck, button.dataset.operation, button.dataset.day)
   if (agent && button.dataset.agentRemove) void changeAgentAction(button, button.dataset.agentRemove, 'remove')
   if (agent && button.dataset.memoryDraft) void changeMemory(button, button.dataset.memoryOperation, button.dataset.memoryDraft)
+  if (agent && button.dataset.repairMetric) void repairReply(button)
   if (toggleToday) {
     const action = currentToday().actions.find(item => item.kind === toggleToday)
     if (action) {
