@@ -21,6 +21,8 @@ python -m health_agent.web --qibu-home --qibu-data-dir .qibu-data
 
 用户端、开发工作台和命令行共用[十类业务意图](experiments/intent_experiment/README.md#业务意图)。先问「过去七天我的静息心率是多少」，再问「那最高的是哪一天」，可以看到助手沿用指标和时间范围，改为计算最高值及对应日期。用户端设置目标时需要再回复「确认设置」才会保存。
 
+[十类中文路由评测](experiments/intent_experiment/README.md#十类中文路由评测)按来源区分公开原题、中文翻译与项目补充题，并分别核对意图、指标、统计操作及日期。
+
 在 Apple Silicon 上，Web 启动命令可自动加载本机的 Qwen3-4B 意图模型和 LoRA。先说「上周的步数」，再问「那合计呢」，可以检查模型如何利用前文。打开 [运行状态](http://127.0.0.1:8765/api/demo) 查看 `capabilities.intent_model`。没有本地权重时仍可运行规则版。模型路径、PHIA 中文例句许可、关闭方法和评测见[意图识别实验](experiments/intent_experiment/README.md#网页接入)。
 
 开发工作台展示 Agent 分派、工具调用和评测轨迹。安装 Node.js 22 后执行 `npm --prefix web ci` 和 `npm --prefix web run build`，然后去掉 `--qibu-home` 重启服务并打开 [开发工作台](http://127.0.0.1:8765/)。工作台默认提供联合分析和 Skill 评测回放。

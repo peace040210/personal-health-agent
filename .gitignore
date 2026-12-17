@@ -22,3 +22,4 @@ __pycache__/
 /artifacts/rag/*trace*.jsonl
 /rag-developer.jsonl
 /experiments/intent_experiment/phia_zh/
+/experiments/intent_experiment/bench_local/

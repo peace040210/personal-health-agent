@@ -21,6 +21,41 @@
 
 用户端只接受紧接目标提议的「确认设置」或「确认」，中间插入其他消息会取消提议。行动和记忆沿用确认按钮。开发工作台与命令行保留明确设置目标时直接保存的行为。模型无权生成写入指令。运行 `python -m unittest discover -s tests -p test_unified_intent.py` 可验证入口一致性、追问和写入边界。
 
+## 十类中文路由评测
+
+本地基准的评测对象是用户端使用的 `Router.plan`。每题只传入问题及固定前文。规则版、Qwen3-4B-Instruct-2507 的 MLX 4 位基座、同一基座加现有 LoRA 分别运行。两种模型都使用相同的 268 条 PHIA 中文参考例句和原有五标签约束。不开通用模型、联网取证或任何写入工具。评测不检查最终回答是否正确。
+
+| 分组 | 数量 | 来源及标签处理 |
+| --- | ---: | --- |
+| 公开的可穿戴问题 | 299 | Ye Tian 等人的 [LifeAgentBench](https://huggingface.co/datasets/gdfwj/LifeAgentBench)，CC BY 4.0。只取单人单指标原题。按英文题型区分查询、统计和对比，翻译成第一人称中文，保留日期和阈值，去除用户编号和答案要求。每种题型和指标组合最多取 6 条。 |
+| 公开的可穿戴问题 | 135 | Mike A. Merrill 等人的 [PHIA](https://github.com/yahskapar/personal-health-insights-agent)，CC BY-NC 4.0。复用中文统计问句转换，排除例句库的原题和同数字模板，选取额外指标。每种指标和操作组合最多 3 条。 |
+| 手表指令 | 4 | Pratham Kode 的 [smartwatch-lm-0.2](https://huggingface.co/prathamkode/smartwatch-lm-0.2)，MIT。翻译步数、活动分钟、睡眠查询和步数目标修改。保留原许可文件。 |
+| 范围外请求 | 143 | Amazon 的 [MASSIVE 1.1](https://huggingface.co/datasets/AmazonScience/massive)，CC BY 4.0。从简体中文 test 取闹钟、交通等 10 个非健康场景，每个原意图最多 4 条，检查能否返回 unknown。 |
+| 运动教练迁移测试 | 50 | [MoveBench Team](https://github.com/Keep-Tech/MoveBench) 的[论文及基准](https://arxiv.org/abs/2610.26185)，CC BY 4.0。保留全部中文开放题，按原任务 DA、PG、QA 分别映射数据解读、制定计划和健康知识。多需求、伤病和未支持运动会影响结果，单独报告。 |
+| 本地十类测试 | 400 | [中文补充题](challenge_zh.txt)由 AI 编写，每类 40 条，包含 150 条带指定前文的输入。前文在 [bench_run.py](bench_run.py) 给出，覆盖上周睡眠、上周步数、目标确认和午休修改。 |
+
+公开部分没有完整的十类标签。以上中文翻译、题型映射和自编题均未经独立人工复核。模板题共享表达，不能视作等量独立用户。主评测集共 1,031 条，文件 SHA-256 为 `1fe5ecf6db8f3eba9d569e25fb54ee80309b265dacb3d9e873bf7a23491fe056`。不得把题库或错例加入训练和运行时检索后再用同一份数据衡量泛化。
+
+### 本地复现
+
+准备下文的 PHIA 工作簿、`phia_zh/extra.jsonl`、基座和适配器。按照各来源许可在本地使用。`bench_local/` 不入库，含 PHIA 的混合文件仅供非商业评测。首次运行可用 `--download` 从原作者地址获取并校验公开文件，已有文件时可离线运行。以下命令都从仓库根目录执行。
+
+```sh
+python -m experiments.intent_experiment.bench_data --download
+python -m experiments.intent_experiment.bench_run rules
+python -m experiments.intent_experiment.bench_run base
+python -m experiments.intent_experiment.bench_run lora
+python -m experiments.intent_experiment.bench_report
+```
+
+`cases.jsonl` 保存逐题来源、题型、文本、前文编号及预期意图。生成时会将数字归一化，过滤与项目原有训练、验证、测试、路由示例、参考例句同模板的输入，再按规范化文本去重。此步骤无法排除语义改写或基座预训练中的重叠。各模式结果必须与题库指纹和题号顺序完全一致。
+
+`report.csv` 便于逐题审阅，`report.json` 包含按来源和前文分组的准确率、混淆矩阵、每类 F1 和模型调用统计。主分数严格比较最外层业务意图。仅在十类均出现时计算宏平均 F1。对 393 条具有明确操作和日期的公开问题，另核对意图、指标、操作、日期窗口和激活状态。日期以 2024-12-15 为相对时间基准，绝对时间按自然日判断，和前一日对比要求两个单日窗口。连续变化题暂缺对应操作，保留意图分数，单独排除在这项联合核对之外。
+
+对 LoRA 错题，`no_call` 表示本轮没有调用分类器。`reachable` 和 `unreachable` 表示只调用一次时，逐个替换成五个合法标签是否有机会得到正确的业务意图。`multi_call` 单列多次调用。强制替换仅用于离线定位问题，不参与打分。
+
+另用 [tengomucho 的公开健身助手语料](https://huggingface.co/datasets/tengomucho/fitness-coach-function-calling)做独立加测。使用修订版 `ccb44c5d27f0714718ecd2a046b06c5381c73fd2` 的训练分区，提取全部 37 条 `get_step_goal_progress` 请求，译成中文映射为目标复盘。此来源未标明再分发许可，原始 `sources/coach.parquet` 和译稿 `goals_zh.jsonl` 仅在本机保存。已有本地译稿时可用 `bench_data --verify-goals` 核对原始标签与行号，需要 DuckDB。依次给三个 `bench_run` 命令和 `bench_report` 加 `--goals`，比较无前文、明确步数目标前文两种条件。省略目标的问句单独出现时可能需要澄清，因此不能把两次结果合成 74 条独立任务。
+
 ## 现有五分类模型
 
 明确请求先用本地规则解析。已有睡眠时长或步数上下文且规则无法确定动作时，模型从 `analyze`、`explain`、`plan`、`review_goal` 和 `unknown` 中选一个。旧模型的 `analyze` 同时覆盖查记录、统计和对比，路由根据操作及时间范围进一步区分。下面的五分类成绩和 24 条任务序列评测各有独立口径，均不能当作十类业务意图的准确率。
