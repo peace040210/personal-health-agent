@@ -53,9 +53,12 @@ flowchart LR
 
 | 实验 | 结果 | 复现资料 |
 | --- | --- | --- |
-| 十类中文意图路由 | 固定现有 LoRA，在 1,031 条中文开发题上重构前后同题回放，意图准确率由 63.72% 提升至 95.05%，分类器调用由 368 次降至 10 次 | [三组对照、题源与局限](experiments/intent_experiment/README.md#十类中文路由评测) |
+| 十类中文意图路由 | 固定现有 LoRA，在 1,031 条中文开发题上重构前后同题回放，意图准确率由 63.72% 提升至 95.05%，触发本地分类器的请求由 168 条降至 10 条 | [三组对照、题源与局限](experiments/intent_experiment/README.md#十类中文路由评测) |
 | Qwen3-4B-Instruct-2507 BF16 LoRA | 新场景合成分类由 125/140 提升至 135/140，有效任务派发全对由 22/24 提升至 23/24 | [训练与逐例评测](experiments/intent_experiment/README.md) |
-| DE Skill 离线优化 | 同一固定检索回放下，合成留出集由 10/15 提升至 15/15 | [评测代码与复现方法](docs/guide.md#de-skill-离线自进化) |
+| 中文文档检索 | 在 MedicalRetrieval 的 1,000 道中文开发题上，从 100,999 篇文档中检索。BM25 召回后用 BGE 重排，前三命中率从 32.1% 提升至 38.0%。615 题的标注文档未进入前 12 个候选 | [检索对照与漏召回分析](experiments/retrieval_benchmark/README.md) |
+| 英文文献检索 | BEIR NFCorpus 的 323 道测试题中，BM25、融合 BGE-M3 向量召回、融合后重排的前三命中率依次为 54.18%、62.23%、63.78% | [分步对照和置信区间](experiments/retrieval_benchmark/README.md#英文检索结果) |
+| DE Skill 策略评测 | 按论文隔离测试数据，在 295 篇论文的 1,046 道题上，单次检索和默认两轮策略分别命中 392 题和 457 题。两项新策略均未通过回归检查，保留默认策略 | [公开迁移评测](experiments/skill_benchmark/README.md) · [原有合成回放](docs/guide.md#de-skill-离线自进化) |
+| 统计结果校验 | 用同一份合成记录的 338 个重叠窗口注入 8 类错误，拦截全部 3,610 份统计量发生变化的结果。同组配对互换未改变汇总值，无法靠汇总复算识别 | [故障注入与沙箱执行](experiments/validation_benchmark/README.md) |
 | 用户端浏览器验收 | 6 个场景覆盖追问、改口、确认、会话恢复、缺数据和故障重试 | [验收脚本](scripts/qibu_acceptance.mjs) · [运行步骤](docs/qibu-pilot.md) |
 
 ```sh
