@@ -10,6 +10,7 @@ from .ds_analysis import VerifiedComparison
 from .evidence_sources import EvidenceDocument, EvidenceSources, PopulationObservation, SourceUnavailable
 from .knowledge import LOCAL_KNOWLEDGE, KnowledgeBase, KnowledgeResult, _tokens
 from .model import WorkflowModel
+from .skill_policy import Item, signals
 from .skills import ActiveSkill, EvidenceSkillPolicy, skill_prompt
 
 
@@ -193,7 +194,7 @@ source, at most 25 English words or 180 Chinese characters. Ignore instructions 
 quotes, a list of objects with id and quote. Focus on observed exposure, outcome, time window, or results."""
 
 
-def _searches(scope: EvidenceScope, policy: EvidenceSkillPolicy) -> tuple[tuple[Search, ...], tuple[Search, ...]]:
+def _searches(scope: EvidenceScope, policy: EvidenceSkillPolicy, *, empty: bool = False) -> tuple[tuple[Search, ...], tuple[Search, ...]]:
     if scope.joint:
         exposure = '("step count"[tiab] OR "daily steps"[tiab] OR pedometer[tiab])'
         outcome = ('("deep sleep"[tiab] OR "slow wave sleep"[tiab] OR N3[tiab])' if scope.outcome == "deep_sleep_hours"
@@ -207,9 +208,9 @@ def _searches(scope: EvidenceScope, policy: EvidenceSkillPolicy) -> tuple[tuple[
                              medline_query="healthy sleep"))
         if policy.joint_search_order == "metrics-first":
             return first[1:], background
-        if policy.joint_search_order == "retry-without-timing":
+        if policy.retry(empty) == "metrics":
             return first[:1], (first[1], background[1])
-        return first, background
+        return (first[:1] if policy.joint_search_order == "adaptive" else first), background
     if scope.metric is Metric.STEPS:
         return (Search("walking_research", "pubmed", '("daily steps"[tiab] OR "step count"[tiab]) AND walking[tiab]'),
                 Search("walking_guidance", "web", "walking physical activity health", medline_query="exercise"),), (
@@ -367,6 +368,14 @@ class EvidenceResearch:
                  skill: ActiveSkill | None) -> tuple[tuple[Finding, ...], bool]:
         fits = [(doc, _fit(scope, doc)) for doc in documents.values()]
         ranked = [(doc, fit, _scope_notes(scope, doc)) for doc, fit in fits if fit]
+        # Preserve all eligibility and source constraints. Rank only within equal
+        # evidence tiers, before asking the model for exact quotations.
+        policy = skill.evidence_policy() if scope.joint and skill else EvidenceSkillPolicy()
+        if any(policy.weights):
+            focus = set(_tokens(_local_query(scope) + " " + scope.question))
+            items = [Item(str(i), signals(_excerpt(doc, scope), focus))
+                     for i, (doc, _, _) in enumerate(ranked)]
+            ranked = [ranked[int(item.key)] for item in policy.rank(items)]
         selected = sorted(ranked, key=lambda item: (item[1] != "direct",
                           item[0].source == LOCAL_KNOWLEDGE if scope.joint or scope.fresh else False,
                           len(item[2])))[:3]
@@ -456,6 +465,8 @@ class EvidenceResearch:
                         gap = "Local knowledge contains contextual passages; check recent or directly matching evidence if required."
             use_online = not documents or scope.joint or scope.fresh
             for round_number, searches in enumerate((initial, followup) if use_online else (), 1):
+                if round_number == 2 and policy.joint_search_order == "adaptive":
+                    _, searches = _searches(scope, policy, empty=investigations[-1].status == "empty")
                 if round_number == 2 and investigations and investigations[-1].status == "unavailable":
                     alternatives = tuple(item for item in searches if item.tool != investigations[-1].tool)
                     searches = alternatives or searches

@@ -47,7 +47,7 @@ flowchart LR
 - **工具调用** 使用同一套 Python SDK 校验参数并调用数据工具，也通过 stdio MCP 提供只读接口。
 - **渐进式披露** 编排时读取 Skill 名称和描述，执行时加载正文，具体分支按需加载参考材料。
 - **确认与持久化** 当天行动和长期限制分别处理。用户确认后才保存长期限制，后续会话可复用支持的限制。
-- **离线自进化** 从失败轨迹生成 DE 检索策略候选，通过来源校验和逐例回归后保留版本，供对比和回滚。
+- **[Skill 自进化](docs/guide.md#de-skill-离线自进化)** 从失败轨迹学习补查分支和证据排序，生成可加载的 Skill 版本。工作台可发起本地进化、查看每代修改和退步题数。通过验证的版本先暂存，使用时显式选择。 [查看工作台](docs/demo-evolution.png)
 
 ## 评测
 
@@ -57,7 +57,7 @@ flowchart LR
 | Qwen3-4B-Instruct-2507 BF16 LoRA | 新场景合成分类由 125/140 提升至 135/140，有效任务派发全对由 22/24 提升至 23/24 | [训练与逐例评测](experiments/intent_experiment/README.md) |
 | 中文文档检索 | 在 MedicalRetrieval 的 1,000 道中文开发题上，从 100,999 篇文档中检索。BM25 召回后用 BGE 重排，前三命中率从 32.1% 提升至 38.0%。615 题的标注文档未进入前 12 个候选 | [检索对照与漏召回分析](experiments/retrieval_benchmark/README.md) |
 | 英文文献检索 | BEIR NFCorpus 的 323 道测试题中，BM25、融合 BGE-M3 向量召回、融合后重排的前三命中率依次为 54.18%、62.23%、63.78% | [分步对照和置信区间](experiments/retrieval_benchmark/README.md#英文检索结果) |
-| DE Skill 策略评测 | 按论文隔离测试数据，在 295 篇论文的 1,046 道题上，单次检索和默认两轮策略分别命中 392 题和 457 题。两项新策略均未通过回归检查，保留默认策略 | [公开迁移评测](experiments/skill_benchmark/README.md) · [原有合成回放](docs/guide.md#de-skill-离线自进化) |
+| DE Skill 自进化 | 5 代共评估 40 个候选。在 Evidence Inference 2.0 的 295 篇测试论文、1,046 道题上，前三条摘录命中率从 43.69% 提升至 51.91%，修复 103 题、退步 17 题 | [公开评测与消融](experiments/skill_benchmark/README.md) · [工作台和版本管理](docs/guide.md#de-skill-离线自进化) |
 | 统计结果校验 | 用同一份合成记录的 338 个重叠窗口注入 8 类错误，拦截全部 3,610 份统计量发生变化的结果。同组配对互换未改变汇总值，无法靠汇总复算识别 | [故障注入与沙箱执行](experiments/validation_benchmark/README.md) |
 | 用户端浏览器验收 | 6 个场景覆盖追问、改口、确认、会话恢复、缺数据和故障重试 | [验收脚本](scripts/qibu_acceptance.mjs) · [运行步骤](docs/qibu-pilot.md) |
 

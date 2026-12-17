@@ -103,16 +103,18 @@ class ArticleIndex:
     def close(self):
         self.db.close()
 
-    def retrieve(self, prompt: Prompt, modes: set[str]) -> dict[str, list[Quote]]:
+    def retrieve(self, prompt: Prompt, modes: set[str], *, limit: int = LIMIT) -> dict[str, list[Quote]]:
         if prompt.article != self.article:
             raise ValueError("Article/prompt mismatch")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Expected a positive retrieval limit")
         queries = expressions(prompt)
         focus = set(terms(" ".join((prompt.intervention, prompt.comparator, prompt.outcome))))
         pools = {}
         for mode in sorted(modes):
             candidates = self.db.execute(
                 "SELECT pos,body FROM passages WHERE passages MATCH ? ORDER BY bm25(passages), pos LIMIT ?",
-                (queries[mode], LIMIT),
+                (queries[mode], limit),
             ) if queries[mode] else ()
             pools[mode] = [excerpt(self.article, pos, s, focus) for pos, s in candidates]
         return pools

@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { ArrowDown, ArrowRight, Check, CircleAlert, FlaskConical, GitBranch, History, ListChecks, Search } from 'lucide-react'
 import { fitNames, sourceNames } from './TracePanel'
-import type { Candidate, Evolution, Probe, Split } from './types'
+import { EvolutionReportPanel } from './EvolutionReportPanel'
+import type { Candidate, Evolution, LegacyEvolution, Probe, Split } from './types'
 
 const splitNames: Record<Split, string> = { dev: '开发集', val: '验证集', test: '留出集' }
 const strategyNames: Record<string, string> = {
@@ -27,7 +28,15 @@ function ProbeResult({ title, probe }: { title: string; probe?: Probe }) {
 }
 
 export function EvolutionPanel({ data }: { data: Evolution }) {
-  const [chosenVersion, setChosenVersion] = useState(data.version)
+  return data.schema === 'skill-evolution/v2'
+    ? <EvolutionReportPanel key={data.run} data={data} />
+    : <LegacyPanel key={data.run} data={data} />
+}
+
+function LegacyPanel({ data }: { data: LegacyEvolution }) {
+  const [chosenVersion, setChosenVersion] = useState(
+    data.candidates.find(choice => choice.version === data.version)?.version ?? data.candidates[0]?.version,
+  )
   const candidate = data.candidates.find(value => value.version === chosenVersion)
   const usefulFamily = (choice: Candidate | undefined) => {
     const regressed = Object.values(choice?.cases ?? {}).find(row => !row.passed && data.cases[row.family]?.passed)
@@ -40,8 +49,8 @@ export function EvolutionPanel({ data }: { data: Evolution }) {
   return <div className="evolution-view">
     <section className="evolution-banner">
       <span className="banner-icon"><FlaskConical size={25} /></span>
-      <div><h2>DE 检索策略回放</h2><p>按场景隔离合成数据，由模型提出候选，并用固定检索结果复测。</p></div>
-      <span className="pill green">已通过留出评测</span>
+      <div><h2>DE 检索策略 · 合成业务回归</h2><p>按场景隔离合成数据，用固定检索结果复测候选策略。</p></div>
+      <span className="pill neutral">{data.status === 'released' ? '历史发布记录' : '历史评测记录'}</span>
     </section>
     <div className="score-grid">
       {(Object.keys(splitNames) as Split[]).map(split => {
@@ -58,13 +67,14 @@ export function EvolutionPanel({ data }: { data: Evolution }) {
         <div className="panel-heading"><span className="heading-icon"><GitBranch size={18} /></span><div><h2>候选策略</h2><span>选择版本以检查命中与回退</span></div></div>
         <div className="candidates">
           {data.candidates.map(choice => {
-            const adopted = choice.version === data.version
+            const adopted = choice.status === 'selected'
+            const rejected = choice.status === 'rejected'
             return <button type="button" className="candidate" key={choice.version} aria-pressed={choice.version === chosenVersion}
               onClick={() => { setChosenVersion(choice.version); setFamily(usefulFamily(choice)) }}>
-              <span className={'candidate-symbol ' + (adopted ? 'accepted' : 'rejected')}>{adopted ? <Check size={16} /> : <CircleAlert size={16} />}</span>
+              <span className={'candidate-symbol ' + (adopted ? 'accepted' : rejected ? 'rejected' : 'neutral')}>{adopted ? <Check size={16} /> : <CircleAlert size={16} />}</span>
               <span><strong>{strategyNames[choice.policy.joint_search_order] ?? choice.policy.joint_search_order}</strong>
                 <small>开发 {choice.dev.passed}/{choice.dev.total} · 验证 {choice.val.passed}/{choice.val.total}</small></span>
-              <span className={'pill ' + (adopted ? 'green' : 'amber')}>{adopted ? '入选' : '淘汰'}</span>
+              <span className={'pill ' + (adopted ? 'green' : rejected ? 'amber' : 'neutral')}>{adopted ? '入选' : rejected ? '淘汰' : '未记录'}</span>
             </button>
           })}
         </div>

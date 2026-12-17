@@ -96,6 +96,16 @@ def main() -> None:
     args = parser.parse_args()
     run = args.run.resolve()
     release = _read(run / "report.json")
+    if (run / "dashboard.json").is_file():
+        data = _read(run / "dashboard.json")
+        if data["schema"] != "skill-evolution/v2" or data["run"] != release["run"]:
+            raise ValueError("实验与工作台摘要版本不符。")
+        _write("evolution.json", dict(data, origin="sample"))
+        if args.deepseek_env:
+            if not data.get("version"):
+                raise ValueError("未暂存版本，不能导出联合分析。")
+            export_joint(args.deepseek_env, run.parent.parent, data["version"])
+        return
     if not release["lessons"] or not release["released_version"]:
         raise ValueError("请选择有通过评测版本的实验。")
     root = run.parent.parent

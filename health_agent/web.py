@@ -54,6 +54,8 @@ class WebConfig:
     tool_model: ToolModel | None = None
     online_evidence: bool = False
     skills: SkillRegistry | None = None
+    evolution_root: Path | None = None
+    evidence_archive: Path | None = None
     qibu_dir: Path | None = None
     qibu_home: bool = False
     qibu_seed_db: Path | None = None
@@ -162,7 +164,7 @@ class DemoRuntime:
         self.rag_trace_lock = Lock()
         self.sources = EvidenceSources.from_environment() if config.online_evidence else LocalEvidenceOnly()
         self.replay = _read_sample("joint.json")
-        self.evolution = _read_sample("evolution.json")
+        self.evolution_lock = Lock()
 
     @contextmanager
     def session_store(self, session: UUID, *, qibu: bool = False):
@@ -220,6 +222,11 @@ class DemoRuntime:
 def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     consumer = config.project / "user-web" / "dist"
     frontend = config.frontend or config.project / "web" / "dist"
+    if config.evidence_archive and not config.evolution_root:
+        raise ValueError("公开自进化需指定单独的 --evolution-root。")
+    if config.evolution_root and any(config.evolution_root.resolve().is_relative_to(d.resolve())
+                                     for d in (consumer, frontend)):
+        raise ValueError("自进化输出目录必须放在静态网页目录之外。")
     if config.rag_trace_file is not None:
         trace_path = config.rag_trace_file.resolve()
         if any(trace_path.is_relative_to(directory.resolve()) for directory in (consumer, frontend)):
@@ -299,9 +306,54 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
+    def local_evolution(request: Request) -> bool:
+        return (config.evolution_root is not None and request.client is not None
+                and request.client.host in ("127.0.0.1", "::1")
+                and request.url.hostname in ("localhost", "127.0.0.1", "::1"))
+
     @app.get("/api/evolution")
-    def evolution():
-        return app.state.demo.evolution
+    def evolution(request: Request):
+        source = config.evolution_root or config.project / ".skill-evolution"
+        latest = source / "latest.json"
+        try:
+            if latest.is_file():
+                if latest.is_symlink() or latest.stat().st_size > 512_000:
+                    raise ValueError
+                data = json.loads(latest.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or data.get("schema") != "skill-evolution/v2":
+                    raise ValueError
+            else:
+                data = _read_sample("evolution.json")
+        except (OSError, ValueError) as error:
+            raise HTTPException(409, "自进化报告损坏或版本不匹配，请检查运行目录。") from error
+        return dict(data, can_run=local_evolution(request),
+                    run_dataset="public" if config.evidence_archive else "replay")
+
+    @app.post("/api/evolution/run")
+    def run_evolution(request: Request):
+        # Only operator-configured paths. No chat data, model gateway or network
+        # retrieval. Never replace the current server's in-memory skill registry.
+        if (not local_evolution(request) or request.headers.get("X-Qibu-Evolution") != "run"
+                or request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/")):
+            raise HTTPException(403, "仅允许已配置输出目录的本机工作台发起进化。")
+        from .skill_evolution import evolve_de
+        runtime = app.state.demo
+        if not runtime.evolution_lock.acquire(blocking=False):
+            raise HTTPException(409, "本机已有自进化任务正在运行。")
+        try:
+            loader = None
+            if config.evidence_archive:
+                from experiments.skill_benchmark.adapter import load_trials
+
+                def loader(split):
+                    return load_trials(config.evidence_archive, split, config.evolution_root / "cache")
+            evolve_de(None, SkillRegistry(), config.evolution_root, loader=loader)
+            return evolution(request)
+        except (ValueError, OSError) as error:
+            _LOGGER.warning("本机进化失败，保留当前版本。", exc_info=True)
+            raise HTTPException(409, "请核对本机评测文件和输出目录，公开版本需使用相同的公开集。") from error
+        finally:
+            runtime.evolution_lock.release()
 
     def today() -> date:
         return config.qibu_today or datetime.now(ZoneInfo("Asia/Shanghai")).date()
@@ -452,6 +504,8 @@ def main() -> None:
     parser.add_argument("--rag-trace-file", type=Path, help="将检索顺序写入本机文件，不进入聊天响应")
     parser.add_argument("--skill-root", type=Path)
     parser.add_argument("--de-version", default="v1")
+    parser.add_argument("--evolution-root", type=Path, help="在本机工作台启用离线自进化，指定独立输出目录")
+    parser.add_argument("--evidence-archive", type=Path, help="自进化时使用本地公开论文评测压缩包")
     parser.add_argument("--qibu-data-dir", type=Path, help="为栖步保存会话与行动的本地目录")
     parser.add_argument("--qibu-seed-db", type=Path,
                         help="用已经导入数据的 SQLite 文件作为栖步会话的数据种子")
@@ -463,6 +517,7 @@ def main() -> None:
     skills = SkillRegistry(options.skill_root, {"DE": options.de_version})
     config = WebConfig(model=model, tool_model=model, online_evidence=options.online_evidence, skills=skills,
                        intent_model=_web_intent(options, parser),
+                       evolution_root=options.evolution_root, evidence_archive=options.evidence_archive,
                        qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home,
                        qibu_seed_db=options.qibu_seed_db,
                        evidence_kb=options.evidence_kb,

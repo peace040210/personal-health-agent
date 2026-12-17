@@ -16,7 +16,7 @@ rag = ["torch>=2.5", "transformers>=4.50,<5"]
 intent = ["mlx-lm>=0.28,<0.33"]
 
 [tool.setuptools]
-packages = ["health_agent"]
+packages = ["health_agent", "experiments.skill_benchmark"]
 include-package-data = false
 
 [tool.setuptools.package-data]

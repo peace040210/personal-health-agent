@@ -66,6 +66,7 @@ function App() {
   const [loadError, setLoadError] = useState('')
   const [chatError, setChatError] = useState('')
   const [evolutionError, setEvolutionError] = useState('')
+  const [evolutionRunning, setEvolutionRunning] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [evolutionAttempt, setEvolutionAttempt] = useState(0)
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -78,6 +79,10 @@ function App() {
   }, [])
 
   useEffect(() => {
+    document.title = page === 'evolution' ? 'Skill 自进化 · Personal Health Agent' : 'Personal Health Agent · 演示工作台'
+  }, [page])
+
+  useEffect(() => {
     let alive = true
     api<Demo>('/api/demo').then(value => { if (alive) setDemo(value) }).catch(error => {
       if (alive) setLoadError(error.message)
@@ -87,11 +92,16 @@ function App() {
 
   useEffect(() => {
     if (page !== 'evolution' || evolution) return
-    let alive = true
-    api<Evolution>('/api/evolution').then(value => { if (alive) setEvolution(value) }).catch(error => {
-      if (alive) setEvolutionError(error.message)
+    const controller = new AbortController()
+    api<Evolution>('/api/evolution', { cache: 'no-store', signal: controller.signal }).then(value => {
+      if (!controller.signal.aborted) {
+        setEvolutionError('')
+        setEvolution(value)
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) setEvolutionError(error.message)
     })
-    return () => { alive = false }
+    return () => controller.abort()
   }, [page, evolution, evolutionAttempt])
 
   useEffect(() => {
@@ -101,6 +111,28 @@ function App() {
   function navigate(next: Page) {
     window.location.hash = next === 'evolution' ? 'evolution' : 'chat'
     setPage(next)
+  }
+
+  function reloadEvolution() {
+    setEvolutionError('')
+    setEvolution(null)
+    setEvolutionAttempt(n => n + 1)
+  }
+
+  async function runEvolution() {
+    if (evolutionRunning || evolution?.schema !== 'skill-evolution/v2' || !evolution.can_run) return
+    setEvolutionRunning(true)
+    setEvolutionError('')
+    try {
+      setEvolution(await api<Evolution>('/api/evolution/run', {
+        method: 'POST',
+        headers: { 'X-Qibu-Evolution': 'run' },
+      }))
+    } catch (error) {
+      setEvolutionError(error instanceof Error ? error.message : '本次自进化运行失败。')
+    } finally {
+      setEvolutionRunning(false)
+    }
   }
 
   async function send(question: string) {
@@ -144,7 +176,7 @@ function App() {
   const analysis = turn?.details.sandbox_analyses[0]
   const hasLiveJoint = demo?.capabilities.joint_live
 
-  return <div className="shell">
+  return <div className={page === 'evolution' ? 'shell evolution-page' : 'shell'}>
     <aside className="sidebar">
       <a className="brand" href="#chat" onClick={() => navigate('chat')}>
         <span className="brand-symbol"><HeartPulse size={23} strokeWidth={2.1} /></span>
@@ -163,22 +195,39 @@ function App() {
       </section>
       <div className="sidebar-footer">
         <a href="/docs" target="_blank" rel="noreferrer"><span>API 文档</span><ArrowUpRight size={16} /></a>
-        <a href="https://github.com/Google-Health/consumer-health-research/tree/3e9d1e4877a54cf81ce8ef34085006952dd19601/personal_health_agent/data/sample"
-          target="_blank" rel="noreferrer"><span>演示数据来源</span><ArrowUpRight size={16} /></a>
+        {page === 'chat' && <a href="https://github.com/Google-Health/consumer-health-research/tree/3e9d1e4877a54cf81ce8ef34085006952dd19601/personal_health_agent/data/sample"
+          target="_blank" rel="noreferrer"><span>演示数据来源</span><ArrowUpRight size={16} /></a>}
+        {page === 'evolution' && evolution?.schema === 'skill-evolution/v2' && evolution.dataset === 'public' &&
+          <a target="_blank" rel="noreferrer" href="https://github.com/jayded/evidence-inference/tree/a661e8c14f973398380c8865cf2f27a535aaaf6d/annotations">
+            <span>公开评测数据</span><ArrowUpRight size={16} />
+          </a>}
       </div>
     </aside>
     <main>
       <header className="topbar">
         <span><Activity size={15} /> PersonalHealthAgent</span>
-        <div><span className="data-tag"><Database size={13} />公开合成数据</span>{demo && <span className="desktop-only">截至 {demo.dataset.as_of}</span>}</div>
+        {page === 'chat' ?
+          <div><span className="data-tag"><Database size={13} />公开合成数据</span>{demo && <span className="desktop-only">截至 {demo.dataset.as_of}</span>}</div> :
+          evolution && <span className="data-tag"><Database size={13} />{evolution.schema === 'skill-evolution/v2'
+            ? evolution.origin === 'local' ? '本机运行结果' : '内置运行快照'
+            : '历史回放'}</span>}
       </header>
       <div className="main-content">
         <header className="page-heading">
           <div>
             <h1>{page === 'chat' ? '对话工作台' : 'Skill 自进化'}</h1>
-            <p>{page === 'chat' ? '看清一次提问如何变成分析、证据和下一步行动。' : '从一次漏检到一个通过评测的新版本。'}</p>
+            <p>{page === 'chat' ? '看清一次提问如何变成分析、证据和下一步行动。' : '查看检索失败的原因、策略改动和验证结果。'}</p>
           </div>
           {page === 'chat' && demo && <button className="secondary-button" onClick={() => chooseExample('joint')} disabled={!!pending}><RotateCcw size={15} />重置演示</button>}
+          {page === 'evolution' && evolution && <div className="evolution-actions">
+            {evolution.schema === 'skill-evolution/v2' && evolution.can_run && <>
+              <span>{evolutionRunning ? '正在运行' : '将运行'}{evolution.run_dataset === 'public' ? '公开迁移评测' : '合成业务回归'}</span>
+              <button className="secondary-button run-evolution" onClick={runEvolution} disabled={evolutionRunning}>
+                {evolutionRunning ? <><LoaderCircle size={15} />执行中</> : <><Play size={15} />运行自进化</>}
+              </button>
+            </>}
+            <button className="secondary-button" onClick={reloadEvolution} disabled={evolutionRunning}><RotateCcw size={15} />重新加载</button>
+          </div>}
         </header>
         {page === 'chat' ? <>
           <section className="overview" aria-label="当前运行概览">
@@ -223,8 +272,12 @@ function App() {
             </section>
             <TracePanel key={history.length} turn={turn} busy={!!pending} progress={progress} />
           </div>
-        </> : evolution ? <EvolutionPanel data={evolution} /> : evolutionError ?
-          <div className="inline-error" role="alert">{evolutionError} <button onClick={() => { setEvolutionError(''); setEvolutionAttempt(n => n + 1) }}>重新加载</button></div> :
+        </> : evolution ? <>
+          {evolutionError && <div className="inline-error" role="alert">{evolutionError} 已保留之前的报告。</div>}
+          {evolutionRunning && <div className="loading" role="status">正在执行本机评测，完成前仍展示上一份报告。</div>}
+          <EvolutionPanel data={evolution} />
+        </> : evolutionError ?
+          <div className="inline-error" role="alert">{evolutionError} <button onClick={reloadEvolution}>重新加载</button></div> :
           <div className="loading"><LoaderCircle size={18} /> 正在读取评测报告</div>}
         <footer className="page-footer"><Layers3 size={14} /> PersonalHealthAgent<span>Python · FastAPI · React</span></footer>
       </div>
