@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from .agents import Analysis, DomainExpertAgent, HealthCoachAgent, Interpretation
 from .coaching import CoachingLoop
 from .collaboration import AgentRole, Assignment, Collaboration, Workflow, WorkflowPlanner
-from .domain import BusinessIntent as Kind, CoachMemory, Intent, Metric, Route, Task, TraceEvent, Window
+from .domain import BusinessIntent as Kind, CoachMemory, Intent, Metric, Route, Status, Task, TraceEvent, Window
 from .ds_analysis import SandboxAnalysis, VerifiedComparison, comparison_arguments
 from .evidence import EvidenceReport, EvidenceResearch, EvidenceScope, asks_public_evidence
 from .measurements import MeasurementReader
@@ -95,9 +95,10 @@ class Orchestrator:
         context = self.store.context(session)
         route = prepared_route or self.router.plan(message.strip(), context, today)
         decision = route.decision
-        local_read = decision and decision.intent in {Kind.QUERY, Kind.ANALYZE} and (
+        local_read = decision and decision.status is Status.ACTIVE and (
+            decision.intent in {Kind.QUERY, Kind.ANALYZE} or decision.comparison) and (
             not route.tasks or (len(route.tasks) == 1 and decision.operation in
-                                {"max", "min", "argmax", "argmin", "median", "stddev", "count_if"}))
+                                {"max", "min", "argmax", "argmin", "median", "stddev", "count_if", "streak_up", "streak_down"}))
         skills = self.skills.start() if self.skills else None
         workflow = (Workflow(AgentRole.DATA_SCIENCE, (), ()) if local_read else
                     self.workflow.plan(message, context, route, skills=self.skills.metadata if self.skills else ()))

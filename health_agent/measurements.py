@@ -1,12 +1,12 @@
 """Date-aligned local record queries for all intent consumers."""
-import operator
 import re
 import statistics
 from dataclasses import dataclass
 from datetime import date
 
 from .domain import Decision, Metric, Window
-from .intent import _THRESHOLD, operation
+from .intent import operation
+from .quantities import count_threshold
 from .store import Store
 from .wearable import METRIC_LABELS, METRIC_UNITS, SLEEP_METRICS, WEARABLE_METRICS
 
@@ -51,16 +51,24 @@ def _metric_summary(metric: str, text: str, values: tuple[float, ...], *,
     op = op or operation(text, metric)
     label = _METRICS[metric]
     if op == "count_if":
-        threshold = _THRESHOLD.search(text)
-        if not threshold or metric != "sleep_hours":
-            return "请明确要统计的睡眠时长条件"
-        comparator, number, unit = threshold.groups()
-        target = float(number) * (60 if unit == "小时" else 1)
-        tests = {"不超过": operator.le, "至少": operator.ge, "至少有": operator.ge,
-                 "超过": operator.gt, "不足": operator.lt, "不到": operator.lt, "少于": operator.lt,
-                 "正好": operator.eq, "正好是": operator.eq}
-        count = sum(tests[comparator](round(value * 60, 6), target) for value in values)
-        return f"睡眠时长{threshold[0]}的有 {count} 天"
+        result = count_threshold(text, metric, values)
+        if not result:
+            return f"请明确{label}的数值条件和单位"
+        condition, count = result
+        name = "睡眠时长" if metric == "sleep_hours" else label
+        return f"{name}{condition}的有 {count} 天"
+    if op in {"streak_up", "streak_down"}:
+        direction = "增加" if op == "streak_up" else "减少"
+        best = run = pairs = 0
+        for i in range(1, len(dates)):
+            adjacent = (dates[i] - dates[i - 1]).days == 1
+            pairs += int(adjacent)
+            changed = values[i] > values[i - 1] if op == "streak_up" else values[i] < values[i - 1]
+            run = run + 1 if adjacent and changed else 0
+            best = max(best, run)
+        if not pairs:
+            return f"{label}需要至少两个相邻日期的记录"
+        return f"{label}最长连续{direction} {best} 天（逐日与前一天比较，缺测中断）"
     if op == "trend":
         if len(set(dates)) < 3:
             return f"{label}趋势需要至少三个有记录的日期"
@@ -145,6 +153,8 @@ class MeasurementReader:
             return self._read_sleep_stages(window, new_state)
         if metric == "steps" and re.search(r"晚|夜间", text):
             return Reply("样例步数按整天记录", ("可以查同一天的全天步数。",)), new_state
+        if decision.operation == "compare":
+            return self._compare(decision)
         points = self.points(metric, window)
         values = tuple(value for _, value in points)
         provenance = self.provenance(metric, window)
@@ -174,6 +184,41 @@ class MeasurementReader:
                 lines.append("深睡 " + _duration(deep[0]) + "。")
         lines.append(_source_line(provenance))
         return Reply(title, tuple(lines), agents=("DS",), data_source=provenance), new_state
+
+    def _compare(self, decision: Decision) -> tuple[Reply, dict]:
+        metric = decision.metric
+        first, second = decision.windows
+        focus = first if decision.focus_first else second
+        state = {"last_query": {"metric": metric, "start": focus.start.isoformat(), "end": focus.end.isoformat()}}
+        lines = []
+        means = []
+        for window in (first, second):
+            points = self.points(metric, window)
+            if not points or len({day for day, _ in points}) != len(points):
+                lines.append(f"{window} 缺少记录或有重复日期，无法比较。")
+                continue
+            mean = statistics.mean(value for _, value in points)
+            means.append(mean)
+            lines.append(f"{window} 日均 {_measure_display(metric, mean)}，有记录 {len(points)}/{window.days} 天。")
+            lines.append(_source_line(self.provenance(metric, window)))
+        if len(means) < 2:
+            return Reply("数据不足，不能把缺失值当作 0", tuple(lines), agents=("DS",)), state
+        before, after = means[::-1] if decision.focus_first else means
+        subject, reference = ("前一时段", "后一时段") if decision.focus_first else ("后一时段", "前一时段")
+        label = _METRICS[metric]
+        if decision.comparison in {"ratio", "percent"}:
+            if before == 0:
+                return Reply(f"{reference}为 0，无法计算比例", tuple(lines), agents=("DS",)), state
+            if decision.comparison == "ratio":
+                change = f"是{reference}的 {after / before:.2f} 倍"
+            else:
+                change = f"相对{reference}变化 {(after / before - 1):+.1%}"
+        elif before == after:
+            change = f"与{reference}持平"
+        else:
+            direction = "高" if after > before else "低"
+            change = f"比{reference}{direction} {_measure_display(metric, abs(after - before))}"
+        return Reply(f"{subject}{label}日均{change}", tuple(lines), agents=("DS",)), state
 
     def _read_sleep_stages(self, window: Window, new_state: dict) -> tuple[Reply, dict]:
         parts = []

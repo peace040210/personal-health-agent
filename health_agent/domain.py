@@ -101,6 +101,8 @@ class Decision:
     minutes: int | None = None
     target: float | None = None
     threshold: str | None = None
+    comparison: str | None = None
+    focus_first: bool = False
 
     @property
     def metric(self) -> str | None:

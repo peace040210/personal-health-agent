@@ -10,10 +10,12 @@ from .coaching import coaching_route
 from .domain import BusinessIntent as Kind, Context, Decision, Intent, Journey, Metric, Route, Status, Task, Window
 from .evidence import asks_public_evidence, local_concept, needs_evidence
 from .intent import (
-    _ABS_DATE, _CONDITION, _HEART, _NEGATION, _TOPIC_ONLY, _WINDOW, _windows, metric_names,
+    _CONDITION, _HEART, _NEGATION, _TOPIC_ONLY, metric_names,
     control, knowledge_area, metric_selection, operation, reading, semantic_decision,
 )
 from .model import IntentModel, WorkflowModel
+from .periods import _COMPARE, _WINDOW, _PREVIOUS, _windows
+from .quantities import goal_value
 
 
 INTENT_SYSTEM = (
@@ -31,18 +33,18 @@ INTENT_CHOICES = ("analyze", "explain", "plan", "review_goal", "unknown")
 _SENTENCES = re.compile(r"[。！？!?；;\n]+")
 _SPLIT = re.compile(r"[，,]+|(?=顺便|另外|同时|但是|但(?=先|不要|不需要|只)|只(?:看|查|分析|比较)|再(?:看|查|比较|复盘|解释|制定))")
 _SIGNALS = {
-    Intent.SET_GOAL: re.compile(r"(?:设成|设为|改成|改为|定为|调整为|设置|设定)(?:我的)?(?:睡眠|步数)?(?:目标)?"),
+    Intent.SET_GOAL: re.compile(r"(?:设成|设为|改成|改为|改到|定为|调整[至为到]|调整(?=.{0,12}目标[至为到])|设置|设定|更新[为到]|调[低高]到|[上下]调到|存成)(?:我的)?(?:睡眠|步数)?(?:目标)?"),
     Intent.REVIEW: re.compile(r"复盘|达标|达成|进度|目标完成|(?:原定|原先|之前定的|已登记的)(?:目标|标准|门槛).{0,8}(?:差|完成|超过|达到)"),
-    Intent.PLAN: re.compile(r"建议|推荐|计划|改善|怎么调整|制定|定个|目标"),
-    Intent.EXPLAIN: re.compile(r"解释|解读|为什么|是什么意思|什么意思|怎么算|怎么计算|如何计算|如何(?:正确)?理解|什么是|好不好|正常吗|代表什么|说明什么"),
+    Intent.PLAN: re.compile(r"建议|推荐|计划|改善|怎么调|思路|点子|主意|做法|怎么把|怎样才能|制定|定个|目标|方案|办法|怎么安排|怎么做|怎么试|怎样把|先试什么|帮我.{0,12}安排"),
+    Intent.EXPLAIN: re.compile(r"解释|解读|为什么|是什么意思|什么意思|怎么算|怎么计算|如何计算|如何(?:正确)?理解|什么是|好不好|正常吗|代表什么|说明[什么啥]|得够吗|算得够|算够吗|影响结论|按哪.{0,6}算|影响平均|拉低|对不上|意味着|怎么读|靠谱吗|算上|算零|算在内|算进去|分母|口径|原因是什么|是按.{1,14}还是|按.{0,10}切开"),
     Intent.ANALYZE: re.compile(r"查|看|分析|比较|对比|趋势|走势|平均|总步数|怎么样|变化|差多少|多久|多少|数据|记录"),
 }
 _BACKGROUND = re.compile(r"之前|上次|刚才|已经")
 _DATA_PREFACE = re.compile(r"^(?:根据|结合|基于|参考|用).*(?:记录|数据)$")
-_METHOD = re.compile(r"平均|日均|均值|记录覆盖|统计口径")
+_METHOD = re.compile(r"平均|日均|均值|记录覆盖|统计口径|分母|缺失")
 _CANCEL_GOAL = re.compile(r"(?:不要|别|取消|不用|先不|暂不)(?:真的|再|帮我)?(?:设|改|保存|写入)|[，,。](?:还是)?算了")
 _CONTINUE = re.compile(r"^(?:那|就|看看?|查查?|选)?\s*(睡眠(?:时长)?|步数)[吧呢。！! ]*$")
-_PROMPT = re.compile(r"问|想|请|帮我|看看|查查|复盘|怎么|呢|多少|为什么")
+_PROMPT = re.compile(r"问|想|请|帮我|看看|查查|复盘|怎么|呢|多少|为什么|说明|啥|什么|[？?]")
 _SYMPTOMS = re.compile(r"症状|诊断|胸痛|胸闷|头晕|呼吸困难|吞咽困难|喉咙痛|昏厥")
 _HEALTH_OUT_OF_SCOPE = re.compile(r"用药|药量|药物|心率|血压|血糖")
 _UNSUPPORTED = re.compile(r"(?:入睡|起床)时间|几点(?:睡|起)|深睡|深度睡眠|睡眠评分|睡眠效率")
@@ -107,15 +109,60 @@ def _join_coaching_followups(clauses: list[tuple[int, str]]) -> list[tuple[int, 
     return joined
 
 
+_GOAL_REFERENCE = re.compile(r"目标|标准|门槛|(?:我|自己|原|已|之前).{0,6}定的|设的线|步数线|约好的")
+_PROGRESS = re.compile(r"复盘|达标|达成|进度|进展|执行|达到|实现|完成|合格|够|还[差得剩有]|差[几了多]|多远|"
+                       r"核对|核实|对一下|做到|走到|过了|近了|距离|快到|快到达")
+_SUBJECT = re.compile(r"睡|作息|起床|坐办公室|生物钟|昼夜节律|卧床|打瞌睡|WASO|身体活动|运动|散步|久坐|训练|锻炼|走路", re.I)
+_DEFINITION = re.compile(r"什么是|什么叫|何谓|什么意思|有什么区别|是什么|怎么区分|定义|怎么计算|怎么算|如何计算|"
+                         r"指什么|指哪|说的是|科普|什么单位|作用|好处|概念|区别|差在哪|包括|算不算|换算|"
+                         r"有什么关系|算有运动|是同一个|需要填|怎么理解|解释一下|解释下")
+_PERSONAL = re.compile(r"我的|我昨|我今|这个结果|这些数据|这组|为什么我|刚才|影响结论|好不好|正常吗|记录|和手环|我手机|对不上|不一样|这么少")
+_BOUNDARY = re.compile(r"[。；;！？!?\n]|顺便|另外|同时|然后|接着|但是|再(?:查|比较|复盘|解释|制定)|"
+                       r"[，,]\s*(?:再|又|也要|并且|还要|只(?:看|查|分析|比较)|别|不要|不用|先不|查查?|看下|解释|分析|复盘|算了)")
+_OTHER_DOMAIN = re.compile(r"天气|气温|下雨|会议|开会|行程|日历|闹钟|车票|机票|股票|航班|外卖|快递|新闻")
+_SPORT = re.compile(r"跑步|越野|跑量|配速|爬楼|骑行|马拉松|游泳|羽毛球|运动强度|健身房|力量训练|有氧训练|减脂|增肌")
+
+
 def _target(clause: str, metric: Metric) -> float | None:
-    unit = r"(?:个)?小时" if metric is Metric.SLEEP else r"(万)?步"
-    match = re.search(r"(?:设成|设为|改成|改为|定为|调整为|设置(?:为)?|设定(?:为)?)[^\d.负−-]{0,16}(\d+(?:\.\d+)?)\s*" + unit, clause)
-    if not match:
-        return None
-    value = float(match[1])
-    if metric is Metric.STEPS and match[2]:
-        value *= 10_000
-    return value if value > 0 and metric.valid(value) else None
+    value = goal_value(clause, metric)
+    return value if value and metric.valid(value) else None
+
+
+def _review(text: str) -> bool:
+    return bool(_SIGNALS[Intent.REVIEW].search(text) or
+                _GOAL_REFERENCE.search(text) and _PROGRESS.search(text))
+
+
+def _intent_hits(clause: str) -> dict:
+    """Select the governing verb within a clause. Different tasks keep separate clauses."""
+    hits = {intent: match for intent, pattern in _SIGNALS.items() if (match := pattern.search(clause))}
+    if Intent.SET_GOAL in hits:
+        if "目标" in clause and not re.search(r"(?:已|原|之前|过去)设定的|设定好?的.{0,6}目标", clause):
+            return {Intent.SET_GOAL: hits[Intent.SET_GOAL]}
+        del hits[Intent.SET_GOAL]
+    if _review(clause):
+        return {Intent.REVIEW: _PROGRESS.search(clause) or hits[Intent.REVIEW]}
+    if Intent.EXPLAIN in hits or Intent.PLAN in hits:
+        hits.pop(Intent.ANALYZE, None)
+    return hits
+
+
+def _one_request(text: str) -> bool:
+    if not re.search(r"[，,。；;！？!?\n]", text) and (_NEGATION.search(text) or _CONDITION.search(text)):
+        return not re.search(r"只(?:查|看|分析|比较)|而是", text)
+    if _BOUNDARY.search(text):
+        return False
+    if re.search(r"[，,]", text):
+        if _NEGATION.search(text) or _CONDITION.search(text):
+            return False
+        parts = re.split(r"[，,]", text)
+        if _review(text) and len(metric_names(text)) == 1:
+            return True
+        if "目标" in text and _SIGNALS[Intent.SET_GOAL].search(text) and len(metric_names(text)) == 1:
+            return True
+        if sum(bool(metric_names(part)) for part in parts) > 1 and not _COMPARE.search(text):
+            return False
+    return True
 
 
 class Router:
@@ -129,10 +176,14 @@ class Router:
 
     def plan(self, message: str, context: Context, today: date, *, state: dict | None = None) -> Route:
         """Resolve one request. Consumers execute the returned decision without reclassifying."""
-        text = message.strip()
+        text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", message.strip())
         state = state if state is not None else {"last_query": context.last_query}
         previous = state.get("last_query") or {}
-        if re.fullmatch(r"确认设置[。！! ]*", text) or (
+        if state.get("pending_goal") and re.fullmatch(
+                r"(?:没问题[，,]?)?(?:就按刚才这个数|确认把这个目标)?(?:保存|存下来)吧?[。！! ]*", text):
+            return Route(clarification="如果要保存刚才的目标，请回复“确认设置”。",
+                         decision=Decision(Kind.MANAGE, operation="repeat_confirmation", status=Status.UNCERTAIN))
+        if re.fullmatch(r"确认设置吧?[。！! ]*", text) or (
                 state.get("pending_goal") and re.fullmatch(r"确认[。！! ]*", text)):
             goal = state.get("pending_goal")
             if not goal:
@@ -149,27 +200,31 @@ class Router:
                 return Route(decision=decision)
 
         if (context.pending_message and (metric_selection(text) or _CONTINUE.fullmatch(text)) and
-                _SIGNALS[Intent.ANALYZE].search(context.pending_message) and "目标" not in context.pending_message):
+                (_review(context.pending_message) or _SIGNALS[Intent.ANALYZE].search(context.pending_message))
+                and Intent.SET_GOAL not in _intent_hits(context.pending_message)):
             text = f"{context.pending_message} {text}"
             context = replace(context, pending_message=None, last_metric=None)
         names = metric_names(text)
         measured = names[0] if names else None
         prior = previous.get("metric") or state.get("intent_metric") or context.last_metric
         metric = measured or prior
+        if not measured and _OTHER_DOMAIN.search(text) and not _SUBJECT.search(text) and not _SYMPTOMS.search(text):
+            return Route(clarification="我可以帮你查看健康记录、解读数据或复盘目标。",
+                         decision=Decision(Kind.UNKNOWN, operation="unsupported", status=Status.UNCERTAIN))
         if not metric and re.search(r"昨晚|昨天晚上|前晚|昨夜", text):
             metric = Metric.SLEEP
         if not measured and _HEART.search(text):
             return Route(clarification="你想查静息心率，还是 HRV？",
                          decision=Decision(Kind.UNKNOWN, operation="clarify_metric", status=Status.UNCERTAIN))
-        # A pause within a single request must not split off its subject. Keep real
-        # multi-task boundaries, in particular negated clauses and explicit writes.
-        normalized = re.sub(r"[，,]\s*(?=(?:有(?:什么|哪些)|给我点|有啥|怎么做|该怎么办|该怎么做))", "", text)
-        simple = normalized.rstrip("。！？!? ")
-        single = not re.search(r"[，,。；;！？!?\n]", simple)
-        if single and (_NEGATION.search(simple) or _CONDITION.search(simple)) and not _SIGNALS[Intent.SET_GOAL].search(simple):
+        simple = text.rstrip("。！？!? ")
+        single = _one_request(simple)
+        normalized = re.sub(r"[，,]\s*", "", text) if single else text
+        if single and (_NEGATION.search(simple) or _CONDITION.search(simple)):
             status = Status.NEGATED if _NEGATION.search(simple) else Status.DEFERRED
             return Route(clarification="好的，这次先不处理。", decision=Decision(Kind.UNKNOWN, status=status))
-        if _TOPIC_ONLY.fullmatch(simple):
+        if single and _BACKGROUND.search(text) and re.search(r"(?:查|看|比较|对比|分析)过", text) and not _PROMPT.search(text):
+            return Route(clarification="好的，等你有新的问题再继续。", decision=Decision(Kind.UNKNOWN, status=Status.BACKGROUND))
+        if _TOPIC_ONLY.fullmatch(simple) or re.search(r"只是随口|只是聊|都挺关心", simple):
             return Route(clarification="你想查记录、了解指标含义，还是讨论下一步？",
                          decision=Decision(Kind.UNKNOWN, status=Status.UNCERTAIN))
         if prior in (Metric.SLEEP, Metric.STEPS):
@@ -177,63 +232,94 @@ class Router:
         elif prior:
             context = replace(context, last_metric=None)
 
-        definition = bool(local_concept(text) or re.search(
-            r"什么是|什么意思|是什么意思|有什么区别|是什么|怎么区分|如何定义|怎么计算|怎么算|如何计算", text))
-        extended = metric and metric not in (Metric.STEPS, Metric.SLEEP)
-        if extended and not _is_paired(text) and not asks_public_evidence(text):
-            if result := self._wearable_route(text, names, metric, today, previous, definition):
+        concept = local_concept(text)
+        subject = bool(names or concept or _SUBJECT.search(text))
+        definition = bool(concept or subject and (_DEFINITION.search(text) or re.search(r"为什么|解释|想了解.+影响", text)))
+        paired = _is_paired(text)
+        public = asks_public_evidence(text) and not _review(text)
+        if (not paired and not public and _SPORT.search(text) and not _SYMPTOMS.search(text)
+                and re.search(r"配速|公里|千米|[kK][mM]|[cC][mM]|[kK][gG]|体重|训练负荷|卡路里|心率区间|受伤|有伤|疼痛", text)
+                and not re.search(r"查[询查]?|步数目标|睡眠目标", text)):
+            return Route(clarification="暂不支持专项训练或体能评估。可以查步数、睡眠或可穿戴记录。",
+                         decision=Decision(Kind.UNKNOWN, operation="unsupported", status=Status.UNCERTAIN))
+        if single and not (paired or public or _SYMPTOMS.search(text) or context.pending_message):
+            if result := self._single_request(text, names, metric, today, previous, definition, concept):
                 return result
-            metric = None
-
-        # Avoid calling a classifier for an explicit day, metric selection or a statistic.
-        op = operation(text, metric)
-        date_selection = simple.removeprefix("那").removesuffix("呢").strip()
-        direct = single and not context.pending_message and (
-            _WINDOW.fullmatch(date_selection) or date_selection in {"前晚", "昨夜", "前天"} or metric_selection(simple)
-            or re.search(_ABS_DATE, text) or re.search(r"\d{1,2}[月/]\d", text)
-            or op in {"median", "stddev", "max", "min", "argmax", "argmin", "count_if"})
-        if direct and len(names) < 2 and not (definition or _HEALTH_OUT_OF_SCOPE.search(text) or re.search(
-                r"含义|怎么|解读|解释|如何|代表|说明|达标|目标|建议|计划|改善|复盘", text)):
-            return self._read_route(Route(), text, metric, today, previous)
 
         route = self._plan_tasks(normalized, context, today)
-        if self.coaching:
+        if self.coaching and not any(t.intent is Intent.SET_GOAL for t in route.tasks):
             route = coaching_route(route, text, context)
         active = [task for task in route.tasks if task.status is Status.ACTIVE]
         if active:
             return self._task_decision(route, active, text, today, previous, definition)
         return self._unresolved(route, text, metric, bool(measured), today, previous, definition)
 
-    def _wearable_route(self, text: str, names: tuple[str, ...], metric: str,
-                        today: date, previous: dict, definition: bool) -> Route | None:
-        """The five-label classifier has no training coverage for these measurements."""
-        if _NEGATION.search(text) or _CONDITION.search(text):
-            status = Status.NEGATED if _NEGATION.search(text) else Status.DEFERRED
-            return Route(clarification="好的，这次先不处理。", decision=Decision(Kind.UNKNOWN, status=status))
-        personal = re.search(r"我的|这个结果|这些数据|昨晚|昨天|最近|上周|本周", text)
-        if not personal and (definition or re.search(r"怎么理解|解释一下", text)):
-            area = knowledge_area(metric)
-            tasks = ()
-            if self.evidence and area == "sleep_stages":
-                tasks = (Task(Intent.EXPLAIN, Status.ACTIVE, 0, (Metric.SLEEP,), evidence_question=text),)
-            return Route(tasks=tasks, decision=Decision(Kind.KNOWLEDGE, (metric,), "lookup", area=area))
-        if len(names) > 1 or re.search(r"对比|比较|关联|关系", text):
-            return Route(clarification="这些指标暂不支持联合分析，请先选一个指标或一个时间段。",
-                         decision=Decision(Kind.COMPARE, names or (metric,), "compare", Status.UNCERTAIN))
-        if re.search(r"为什么|怎么回事|解读|解释|怎么理解|说明什么|好不好|正常吗", text):
-            return Route(decision=Decision(Kind.EXPLAIN, (metric,), "interpret", area=knowledge_area(metric)))
-        if not (names or operation(text, metric) != "value" or _WINDOW.search(text)
-                or re.search(r"那|呢|记录|数据|再看|前天|前晚", text) or re.search(_ABS_DATE, text)):
+    def _single_request(self, text: str, names: tuple[str, ...], metric: str | None, today: date,
+                        previous: dict, definition: bool, concept) -> Route | None:
+        """Resolve supported requests as a whole before the legacy five-way fallback."""
+        extended = metric and metric not in (Metric.STEPS, Metric.SLEEP)
+        hits = _intent_hits(text)
+        if hits.keys() & {Intent.SET_GOAL, Intent.REVIEW, Intent.PLAN}:
+            if extended and names:
+                return Route(clarification="这个指标目前支持查询和统计，暂时不能完成这项请求。",
+                             decision=Decision(Kind.UNKNOWN, names, "unsupported", Status.UNCERTAIN))
             return None
-        if re.search(r"目标|建议|计划|改善", text):
-            return Route(clarification="这个指标目前支持查询和统计，暂时不能完成这项请求。",
-                         decision=Decision(Kind.UNKNOWN, (metric,), "unsupported", Status.UNCERTAIN))
-        return self._read_route(Route(), text, metric, today, previous)
+        if not extended and (_HEALTH_OUT_OF_SCOPE.search(text) or _UNSUPPORTED.search(text) and not definition):
+            return None
+        personal = _PERSONAL.search(text) or _WINDOW.search(text)
+        if definition and not (personal or _METHOD.search(text)):
+            topic = metric if names else concept[0] if concept else (
+                Metric.SLEEP if re.search(r"睡|起床|卧床|作息|生物钟|节律|WASO", text, re.I) else Metric.STEPS)
+            area = knowledge_area(topic)
+            axis = Metric.STEPS if topic == Metric.STEPS else Metric.SLEEP
+            tasks = ()
+            if topic in (Metric.SLEEP, Metric.STEPS) or self.evidence and area == "sleep_stages":
+                question = text if self.evidence and (concept or needs_evidence(text) or extended) else None
+                tasks = (Task(Intent.EXPLAIN, Status.ACTIVE, 0, (axis,), evidence_question=question),)
+            return Route(tasks=tasks, decision=Decision(Kind.KNOWLEDGE, names or (topic,), "lookup", area=area))
+        if Intent.EXPLAIN in hits or definition:
+            if extended:
+                return Route(decision=Decision(Kind.EXPLAIN, (metric,), "interpret", area=knowledge_area(metric)))
+            return None
+        if extended and len(names) > 1:
+            return Route(clarification="这些指标暂不支持联合分析，请先选一个指标。",
+                         decision=Decision(Kind.COMPARE, names, "compare", Status.UNCERTAIN))
+        if len(names) > 1:
+            return None
+        separate_dates = re.search(r"各[有是]?多少|分别是多少", text) and len(list(_WINDOW.finditer(text))) == 2
+        if metric and (_COMPARE.search(text) or separate_dates):
+            return self._comparison(text, metric, today, previous)
+        op = operation(text, metric)
+        date_selection = text.strip("那呢。！？!? ").removesuffix("这一天").removeprefix("只查")
+        calendar = _WINDOW.fullmatch(date_selection) or metric and (_WINDOW.search(text) or _PREVIOUS.search(text))
+        statistic = op in {"median", "stddev", "max", "min", "argmax", "argmin", "count_if", "streak_up", "streak_down"}
+        wearable = extended and (names or op != "value" or re.search(r"那|呢|记录|数据|再看", text))
+        explicit = metric and (op in {"mean", "trend"} or re.search(r"几步|几小时|多长时间|换.*看", text))
+        if calendar or statistic or wearable or explicit or metric_selection(text):
+            return self._read_route(Route(), text, metric, today, previous)
+        return None
+
+    @staticmethod
+    def _comparison(text: str, metric: str, today: date, previous: dict) -> Route:
+        try:
+            periods = _windows(text, today, previous)
+            # Keep the periods chronological, but preserve the subject of A 比 B or A 是 B 的几倍.
+            subject = re.split(r"(?:相比|比起|比(?!较)|相当于|是|和|跟|与)", text, maxsplit=1)[0]
+            focus = _windows(subject, today) if subject and subject != text else ()
+        except ValueError as error:
+            return Route(clarification=str(error), decision=Decision(Kind.UNKNOWN, operation="clarify_date",
+                                                                    status=Status.UNCERTAIN))
+        if len(periods) != 2 or metric == "sleep_stages":
+            return Route(clarification="请指定一个具体指标和两个不同的日期或时段。",
+                         decision=Decision(Kind.COMPARE, (metric,), "compare", Status.UNCERTAIN, periods))
+        mode = "ratio" if "几倍" in text else "percent" if re.search(r"百分|涨幅|降幅|增幅", text) else "difference"
+        return Route(decision=Decision(Kind.COMPARE, (metric,), "compare", windows=periods,
+                                       comparison=mode, focus_first=focus == periods[:1]))
 
     def _unresolved(self, route: Route, text: str, metric: str | None, measured: bool,
                     today: date, previous: dict, definition: bool) -> Route:
         source = "intent_model" if route.model_choices else "rules"
-        if route.pending_message and _SIGNALS[Intent.ANALYZE].search(route.pending_message):
+        if route.pending_message and (_review(route.pending_message) or _SIGNALS[Intent.ANALYZE].search(route.pending_message)):
             return replace(route, decision=Decision(Kind.UNKNOWN, operation="clarify_metric", status=Status.UNCERTAIN))
         if (route.model_choices or route.tasks or route.unsupported_journeys
                 or _HEALTH_OUT_OF_SCOPE.search(text) or _UNSUPPORTED.search(text) and not definition):
@@ -254,7 +340,6 @@ class Router:
                 return Route(tasks=(task,), decision=guess)
             source = "fallback"
         return replace(route, decision=Decision(Kind.UNKNOWN, status=Status.UNCERTAIN, source=source))
-
 
     def _task_decision(self, route: Route, active: list[Task], text: str, today: date,
                        previous: dict, definition: bool) -> Route:
@@ -278,7 +363,7 @@ class Router:
         elif task.intent is Intent.EXPLAIN:
             arithmetic = _METHOD.search(text)
             personal = re.search(r"我的|这个结果|这些数据|为什么我|好不好|正常吗", text)
-            if (definition or task.evidence_question) and not (arithmetic or personal):
+            if (definition or task.evidence_question) and not (arithmetic or personal or _PERSONAL.search(text) or _WINDOW.search(text)):
                 area = knowledge_area(metric)
                 decision = Decision(Kind.KNOWLEDGE, metrics, "lookup", area=area, source=source)
             else:
@@ -302,19 +387,22 @@ class Router:
         try:
             decision = reading(text, metric, today, previous, source, analysis=analysis)
         except ValueError as exc:
-            return Route(clarification=str(exc), decision=Decision(Kind.UNKNOWN, operation="clarify_date",
+            return replace(route, tasks=(), clarification=str(exc), decision=Decision(Kind.UNKNOWN, operation="clarify_date",
                                                                    status=Status.UNCERTAIN, source=source))
+        if decision.status is Status.UNCERTAIN:
+            reason = ("请给出一个与指标匹配的数值和单位。" if decision.operation == "count_if" else
+                      "请指定连续变化的起止日期，最多查询 366 天。")
+            return replace(route, tasks=(), clarification=reason, decision=decision)
         if decision.windows:
             route = replace(route, tasks=tuple(
                 replace(t, windows=decision.windows, explicit_window=True) if t.status is Status.ACTIVE else t
                 for t in route.tasks))
         if not route.tasks and metric in (Metric.SLEEP, Metric.STEPS) and decision.windows:
             route = replace(route, tasks=(Task(Intent.ANALYZE, Status.ACTIVE, 0, (Metric(metric),),
-                                               decision.windows, explicit_window=True),))
+                                               decision.windows, show_trend=decision.operation == "trend", explicit_window=True),))
         return replace(route, decision=decision)
 
     def _plan_tasks(self, message: str, context: Context, today: date) -> Route:
-        message = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", message)
         selection = _CONTINUE.fullmatch(message)
         if selection and context.pending_message:
             message = f"{context.pending_message}，指标是{selection[1]}"
@@ -358,7 +446,7 @@ class Router:
                 clarification = "你想查记录、了解指标含义，还是讨论下一步？"
                 continue
             paired = _is_paired(clause)
-            public_question = self.evidence and asks_public_evidence(clause)
+            public_question = self.evidence and asks_public_evidence(clause) and not _review(clause)
             personal = bool(_WINDOW.search(clause) or re.search(r"我的|结合.*记录|根据.*记录|这些记录", clause))
             concept = local_concept(clause) if self.local_knowledge and not personal and not paired else None
             if _METHOD.search(clause) and not public_question:
@@ -407,14 +495,7 @@ class Router:
                     last_explicit_window = bool(supplied_window)
                     continue
 
-            hits = {intent: match for intent, pattern in _SIGNALS.items() if (match := pattern.search(clause))}
-            if Intent.SET_GOAL in hits and "目标" not in clause:
-                del hits[Intent.SET_GOAL]
-            if Intent.SET_GOAL in hits or Intent.REVIEW in hits:
-                hits.pop(Intent.PLAN, None)
-            if any(intent in hits for intent in (Intent.EXPLAIN, Intent.REVIEW, Intent.PLAN, Intent.SET_GOAL)):
-                if Intent.ANALYZE in hits and hits[Intent.ANALYZE][0] in {"平均", "数据", "记录", "多少", "多久"}:
-                    del hits[Intent.ANALYZE]
+            hits = _intent_hits(clause)
             explicit_metrics = _metrics(clause)
             metrics = explicit_metrics or last_metrics
             if not hits and explicit_metrics and _WINDOW.search(clause):
@@ -454,7 +535,7 @@ class Router:
                     status = Status.NEGATED
                 elif conditional or intent is Intent.SET_GOAL and re.search(r"明天|下周|之后|稍后|以后|下次", prefix):
                     status = Status.DEFERRED
-                elif _BACKGROUND.search(prefix) and not _PROMPT.search(clause):
+                elif _BACKGROUND.search(prefix) and not _PROMPT.search(clause) and intent is not Intent.REVIEW:
                     status = Status.BACKGROUND
                 else:
                     status = Status.ACTIVE
@@ -464,13 +545,16 @@ class Router:
 
                 if intent is Intent.REVIEW and not metrics and len(context.goals) == 1:
                     metrics = tuple(context.goals)
+                if not metrics and intent in {Intent.EXPLAIN, Intent.PLAN} and _SUBJECT.search(clause):
+                    metrics = (Metric.SLEEP,) if re.search(r"睡|作息|起床|坐办公室|打瞌睡", clause) else (Metric.STEPS,)
                 if not metrics:
                     tasks.append(Task(intent, Status.UNCERTAIN, index))
                     clarification = "你想处理睡眠时长还是步数？"
                     pending = clause
                     continue
                 if intent is Intent.SET_GOAL:
-                    if re.search(r"怎么|如何|为什么|例如|建议|^(?:是否|可以|能不能).*吗$", clause) or len(metrics) != 1:
+                    if (len(metrics) != 1 or re.search(r"怎么|如何|为什么|例如|建议|假设|取消|算了|还是|没决定|"
+                                                       r"曾经|考虑|(?:能不能|可以|是否).*吗", clause)):
                         tasks.append(Task(intent, Status.UNCERTAIN, index, metrics))
                         clarification = "可以直接说『把睡眠目标设为每天 8 小时』或『把步数目标设为每天 8,000 步』。"
                         continue
@@ -499,7 +583,7 @@ class Router:
                     last_windows, last_explicit_window = task.windows, task.explicit_window
                     break
 
-        if _CANCEL_GOAL.search(message):
+        if _CANCEL_GOAL.search(message) or "没决定" in message:
             tasks = [replace(task, status=Status.NEGATED)
                      if task.intent is Intent.SET_GOAL and task.status is Status.ACTIVE else task
                      for task in tasks]

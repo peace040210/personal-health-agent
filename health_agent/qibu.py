@@ -184,9 +184,10 @@ class QibuAgent:
         context = replace(self.tools.store.context(session), recent=self.tools.recent_for_intent(),
                           last_metric=None, pending_message=state.pop("pending_query", None))
         route = self.core.router.plan(text, context, as_of, state=state)
-        # Any intervening turn invalidates a previous goal proposal.
-        state.pop("pending_goal", None)
+        # Re-prompting for explicit confirmation preserves the proposal. Other turns discard it.
         decision = route.decision
+        if decision.operation != "repeat_confirmation":
+            state.pop("pending_goal", None)
         reply, updated = self._respond(route, text, state, session, as_of, today)
         if route.pending_message and decision.operation == "clarify_metric":
             updated = {**updated, "pending_query": route.pending_message}
@@ -229,7 +230,8 @@ class QibuAgent:
                 pending = {"metric": metric.value, "target": goal.target}
                 return Reply(f"把{metric.label}目标设为每天 {goal.target:g} {metric.unit}？",
                              ("回复“确认设置”后保存，其他回复将取消本次设置。",)), {"pending_goal": pending}
-        if len(active) <= 1 and len(d.metrics) <= 1 and d.intent in {Kind.QUERY, Kind.ANALYZE}:
+        if len(active) <= 1 and len(d.metrics) <= 1 and (
+                d.intent in {Kind.QUERY, Kind.ANALYZE} or d.comparison):
             return MeasurementReader(self.tools.store).read(d, text)
         if len(active) <= 1 and (d.intent is Kind.KNOWLEDGE or (d.intent is Kind.EXPLAIN and d.area)):
             return self._explain(d, text, state)
