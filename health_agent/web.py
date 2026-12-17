@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,7 +26,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .domain import Metric
+from .domain import INTENT_LABELS, BusinessIntent, Metric
 from .ds_sandbox import PythonSandbox
 from .evidence import EvidenceResearch
 from .evidence_sources import EvidenceSources, SourceUnavailable
@@ -35,7 +35,7 @@ from .mlx_intent import MlxIntent
 from .model import DeepSeekWorkflow, IntentModel, Ollama, ToolModel, WorkflowModel
 from .orchestrator import Orchestrator, RunProgress
 from .presentation import turn_details
-from .qibu import ActionConflict, QibuAgent, QibuTools, Reply, lunch_budget_declaration
+from .qibu import ActionConflict, QibuAgent, QibuTools
 from .qibu_memory import MemoryConflict, QibuMemory
 from .reranker import LocalReranker, Reranker
 from .skills import SkillRegistry
@@ -333,6 +333,7 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
             tools = QibuTools(store)
             return {"as_of": runtime.as_of, "today": day, "model_configured": config.model is not None,
                     "intent_model_configured": config.intent_model is not None,
+                    "intent_labels": INTENT_LABELS,
                     "actions": tools.actions(day), "history": tools.history(day, runtime.memory.draft_status(owner)),
                     "memory": runtime.memory.get(owner)}
 
@@ -351,18 +352,14 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                 result = tools.reply_state(previous, day, runtime.memory.draft_status(owner))
                 return {**result, "pending_draft_id": tools.current_draft_id(day)}
             remembered = runtime.memory.get(owner)
-            minutes = lunch_budget_declaration(body.message)
-            if minutes:
-                draft = runtime.memory.propose(owner, body.session_id, minutes)
-                reply = Reply(f"记住工作日午休最多 {minutes} 分钟？",
-                              ("确认后，之后的会话可以用这个限制安排午休或午间行动。",),
-                              intent="memory", memory_draft=draft)
-            else:
-                evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
-                agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills, config.model,
-                                  (remembered or {}).get("minutes"))
-                reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
-            result = asdict(reply)
+            evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
+            agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills,
+                              (remembered or {}).get("minutes"))
+            reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
+            if reply.decision.intent is BusinessIntent.MEMORY:
+                draft = runtime.memory.propose(owner, body.session_id, reply.decision.minutes)
+                reply = replace(reply, memory_draft=draft)
+            result = jsonable_encoder(reply)
             tools.record(body.message, result, turn_id)
             runtime.memory.touch(owner, body.session_id, body.message)
             return {**result, "pending_draft_id": tools.current_draft_id(day)}

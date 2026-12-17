@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 
 from .domain import CoachMemory, Context, Intent, Metric, Route, Status, Task
 from .model import WorkflowModel
-from .router import _TOPIC_ONLY
+from .intent import _TOPIC_ONLY
 from .skills import ActiveSkill, skill_prompt
 
 

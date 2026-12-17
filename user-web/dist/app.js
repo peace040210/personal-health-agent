@@ -9,7 +9,6 @@ const escape = value => String(value).replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 })[char])
 const pages = { overview: '健康概览', chat: '问健康助手', plan: '我的计划' }
-const intentLabels = { analyze: '查询记录', explain: '解释指标', plan: '制定计划', review_goal: '复盘目标', unknown: '需要澄清' }
 let health
 let range = 7
 let metric = 'steps'
@@ -199,7 +198,7 @@ function assistantBubble(result) {
   return '<div class="bubble assistant"><strong>' + escape(result.title) + '</strong>' +
     result.lines.map(line => '<p style="white-space:pre-wrap">' + escape(line) + '</p>').join('') +
     (result.understanding === 'intent_model' ? '<p class="fine-print">本机意图识别 · ' +
-      escape(intentLabels[result.intent] ?? '需要澄清') + '</p>' : '') +
+      escape(agentState?.intent_labels?.[result.decision?.intent ?? result.intent] ?? '需要澄清') + '</p>' : '') +
     (result.understanding === 'fallback' ? '<p class="fine-print">语言模型未返回可用结果，本次使用基础规则。</p>' : '') +
     link + sources + action + addToday + confirm + memory + '</div>'
 }

@@ -1,6 +1,29 @@
 # 意图识别实验
 
-这个实验测的是睡眠和步数助手的本地意图路由。路由先拆分本轮请求，判定指标、时间范围、否定与延后状态。规则没有命中而且已经确定指标时，模型从 `analyze`、`explain`、`plan`、`review_goal` 和 `unknown` 中选一个。写目标由本地规则解析数值、单位和状态。DeepSeek 在任务确认后选择 Agent 协作路径，再改写各 Agent 的子问题。
+## 业务意图
+
+栖步用户端、开发工作台和命令行共用 [Router.plan](../../health_agent/router.py)。每次请求的 [Decision](../../health_agent/domain.py) 分开记录业务意图、指标、操作、时间范围、状态和识别来源。例如「过去七天我的静息心率是多少」对应 `query`。追问「那最高的是哪一天」对应 `analyze` 和 `argmax`，沿用原来的静息心率和日期范围。读数和统计量由本地工具计算。
+
+| 业务意图 | 含义 | 示例 |
+| --- | --- | --- |
+| `query` | 查询记录 | 昨晚睡了多久？ |
+| `analyze` | 统计分析 | 过去七天 HRV 的趋势如何？ |
+| `compare` | 对比分析 | 对比这周和上周的步数 |
+| `explain` | 解读个人数据或统计方法 | 平均睡眠时长怎么计算？ |
+| `knowledge` | 了解健康知识 | 什么是睡眠分期？ |
+| `plan` | 讨论改进计划 | 我想改善睡眠，有什么建议？ |
+| `review_goal` | 复盘已有目标 | 本周步数达标了吗？ |
+| `manage_goal` | 管理目标与行动 | 把步数目标设为每天 8000 步 |
+| `memory` | 提议记住偏好 | 我工作日午休只有十分钟 |
+| `unknown` | 澄清、暂停或拒绝执行 | 我想聊聊睡眠 |
+
+旧接口的 `records` 按操作拆为查询和统计，`coach` 对应制定计划，行动草稿和 `set_goal` 归入目标与行动管理。结束对话等控制信号放在 `operation`，否定、延期、背景和不确定等信息放在 `status`。复合请求保留每个内部任务及其各自的状态，最后一个有效任务决定主要意图。可执行范围仍取决于具体工具与数据。
+
+用户端只接受紧接目标提议的「确认设置」或「确认」，中间插入其他消息会取消提议。行动和记忆沿用确认按钮。开发工作台与命令行保留明确设置目标时直接保存的行为。模型无权生成写入指令。运行 `python -m unittest discover -s tests -p test_unified_intent.py` 可验证入口一致性、追问和写入边界。
+
+## 现有五分类模型
+
+明确请求先用本地规则解析。已有睡眠时长或步数上下文且规则无法确定动作时，模型从 `analyze`、`explain`、`plan`、`review_goal` 和 `unknown` 中选一个。旧模型的 `analyze` 同时覆盖查记录、统计和对比，路由根据操作及时间范围进一步区分。下面的五分类成绩和 24 条任务序列评测各有独立口径，均不能当作十类业务意图的准确率。
 
 ## 网页接入
 
@@ -21,7 +44,7 @@ python -m health_agent.web --qibu-home \
   --intent-examples experiments/intent_experiment/phia_zh/extra.jsonl
 ```
 
-启动后在 `/api/demo` 查看 `capabilities.intent_model` 和 `capabilities.intent_examples`，分别表示是否加载意图模型和已加载的例句数。开发工作台在 `details.route.model_choices` 记录实际模型选择。栖步的 `/api/qibu/chat` 在模型参与时返回 `understanding="intent_model"` 和五类之一的 `intent`。例如先查询上周步数，第二轮只问「那合计呢」，模型可从前文判断要查询，日期和数值仍由本地程序处理。专用的睡眠分期、心率、年龄问答、行动草稿与长期记忆保留原流程。模型不能返回 `set_goal`。无效标签和推理失败会触发澄清。
+启动后在 `/api/demo` 查看 `capabilities.intent_model` 和 `capabilities.intent_examples`，分别表示是否加载意图模型和已加载的例句数。开发工作台在 `details.route.decision` 返回业务决策，在 `details.route.model_choices` 记录实际模型选择。命令行的 `--trace` 输出同样的 `route`。栖步的 `/api/qibu/chat` 返回 `decision`，顶层 `intent` 与 `decision.intent` 一致。先问「上周的步数」，再问「那合计呢」，本机模型参与时可看到 `understanding="intent_model"`、`intent="analyze"` 和 `decision.operation="sum"`。无效标签和推理失败会触发澄清。
 
 ## PHIA 中文数据
 

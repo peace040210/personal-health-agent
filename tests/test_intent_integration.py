@@ -15,7 +15,7 @@ from health_agent.router import INTENT_CHOICES
 
 try:
     from fastapi.testclient import TestClient
-    from health_agent.qibu import _metric_summary
+    from health_agent.measurements import _metric_summary
     from health_agent.web import WebConfig, create_app
 except ImportError:
     TestClient = None

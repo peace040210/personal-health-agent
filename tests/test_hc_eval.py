@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -60,11 +61,12 @@ class HCScenarioTest(unittest.TestCase):
         self.assertEqual([row["today"] for row in report["cases"]], ["2026-11-23", "2026-11-28"])
 
     def test_judge_pass_cannot_override_a_missing_action(self):
-        class Agent:
-            def structured(self, system, payload, schema, *, max_tokens=512):
-                return {"intent": "records"}
+        from health_agent.measurements import Reply
 
-        report = evaluate_hc(Agent(), AgreeingJudge(), case_ids=("fill-nap-duration",))
+        # Explicit action requests no longer consult the language model. Inject
+        # the missing draft where actions are actually proposed.
+        with patch("health_agent.qibu.QibuAgent._draft_action", return_value=(Reply("没有生成行动。"), {})):
+            report = evaluate_hc(judge_model=AgreeingJudge(), case_ids=("fill-nap-duration",))
         totals = summary(report)
         self.assertEqual(totals["judge_votes"]["pass"], 2)
         self.assertEqual(totals["program_pass"], 0)

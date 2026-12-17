@@ -29,6 +29,7 @@ class Store:
             self._has_bedtime = "bedtime_clock" in tables
             self._has_coaching = "coaching_memory" in tables
             self._has_wearable = "wearable_metrics" in tables
+            self._has_query = "query_context" in tables
             return
         self.db = sqlite3.connect(path)
         self.db.executescript("""
@@ -56,6 +57,10 @@ class Store:
                 id TEXT PRIMARY KEY,
                 last_metric TEXT,
                 pending_message TEXT
+            );
+            CREATE TABLE IF NOT EXISTS query_context (
+                session TEXT PRIMARY KEY,
+                details TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS turns (
                 id INTEGER PRIMARY KEY,
@@ -92,6 +97,7 @@ class Store:
         self._has_bedtime = True
         self._has_coaching = True
         self._has_wearable = True
+        self._has_query = True
 
     def close(self) -> None:
         self.db.close()
@@ -418,14 +424,22 @@ class Store:
                 SELECT metric, details FROM coaching_memory WHERE session = ? ORDER BY updated_turn DESC, metric
             """, (session,))
             memories = tuple(CoachMemory(Metric(metric), **json.loads(details)) for metric, details in coaching)
-        return Context(last_metric, state[1] if state else None, tuple(reversed(recent)), self.goals(), memories)
+        query = None
+        if self._has_query:
+            query = self.db.execute("SELECT details FROM query_context WHERE session = ?", (session,)).fetchone()
+        return Context(last_metric, state[1] if state else None, tuple(reversed(recent)), self.goals(), memories,
+                       json.loads(query[0]) if query else None)
 
     def finish_turn(
         self, session: str, message: str, reply: str, metric: Metric | None,
         pending: str | None, updates: dict[Metric, float],
-        *, coaching: dict[Metric, CoachMemory] | None = None,
+        *, coaching: dict[Metric, CoachMemory] | None = None, last_query: dict | None = None,
     ) -> None:
         with self.db:
+            if last_query:
+                self.db.execute("INSERT OR REPLACE INTO query_context VALUES (?, ?)", (session, json.dumps(last_query)))
+            else:
+                self.db.execute("DELETE FROM query_context WHERE session = ?", (session,))
             self.db.executemany("""
                 INSERT INTO goals(metric, target) VALUES (?, ?)
                 ON CONFLICT(metric) DO UPDATE SET target = excluded.target
