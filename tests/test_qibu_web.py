@@ -182,13 +182,21 @@ class QibuAgentWebTest(unittest.TestCase):
 
     def test_provider_failure_uses_rules_and_keeps_the_selected_date(self):
         class UnavailableModel:
+            calls = 0
+
             def structured(self, system, payload, schema, *, max_tokens=512):
+                self.calls += 1
                 return None
 
-        with TestClient(create_app(WebConfig(model=UnavailableModel()))) as client:
+        provider = UnavailableModel()
+        with TestClient(create_app(WebConfig(model=provider))) as client:
             sid = self.new_conversation(client)
             missing = self.chat(client, sid, "帮我看看 2026-11-20 那晚总共睡了多久")
-            self.assertEqual((missing["title"], missing["understanding"]), ("这个日期范围没有相关记录", "fallback"))
+            self.assertEqual((missing["title"], missing["understanding"]), ("这个日期范围没有相关记录", "rules"))
+            self.assertEqual(provider.calls, 0)
+            uncertain = self.chat(client, sid, "睡到哪种阶段才算沉")
+            self.assertEqual(uncertain["understanding"], "fallback")
+            self.assertEqual(provider.calls, 1)
             follow_up = self.chat(client, sid, "那深睡有吗")
             self.assertIn("2026-11-20", follow_up["lines"][0])
             self.assertIsNone(follow_up["draft"])

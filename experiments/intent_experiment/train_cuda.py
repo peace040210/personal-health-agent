@@ -103,9 +103,11 @@ def train(args):
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError('This run requires a CUDA GPU with BF16 support.')
-    manifest = json.loads((CLOUD_DATA / 'manifest.json').read_text(encoding='utf-8'))
+    manifest = json.loads((args.data / 'manifest.json').read_text(encoding='utf-8'))
+    if set(manifest) != {'train', 'valid', 'test'}:
+        raise ValueError('Expected train, valid and test in the data manifest.')
     for name, report in manifest.items():
-        if hashlib.sha256((CLOUD_DATA / f'{name}.jsonl').read_bytes()).hexdigest() != report['sha256']:
+        if hashlib.sha256((args.data / f'{name}.jsonl').read_bytes()).hexdigest() != report['sha256']:
             raise ValueError(f'{name} split has changed.')
     args.out.mkdir(parents=True, exist_ok=False)
     seed = 1370
@@ -117,9 +119,9 @@ def train(args):
     base = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map={'': 0},
                                               local_files_only=True, attn_implementation='sdpa')
     classifier = CudaIntent(base, tokenizer, torch)
-    train_rows = load_rows(CLOUD_DATA / 'train.jsonl')
-    valid_rows = load_rows(CLOUD_DATA / 'valid.jsonl')
-    test_sets = {'frozen_original': read_rows('test'), 'scenario_test': load_rows(CLOUD_DATA / 'test.jsonl')}
+    train_rows = load_rows(args.data / 'train.jsonl')
+    valid_rows = load_rows(args.data / 'valid.jsonl')
+    test_sets = {'frozen_original': read_rows('test'), 'scenario_test': load_rows(args.data / 'test.jsonl')}
     examples = [(classifier.encode(INTENT_SYSTEM, payload(row), INTENT_CHOICES), INTENT_CHOICES.index(row['choice']))
                 for row in train_rows]
     summary = {'model': 'Qwen/Qwen3-4B-Instruct-2507', 'precision': 'bfloat16', 'gpu': torch.cuda.get_device_name(),
@@ -190,6 +192,7 @@ def train(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', type=Path, required=True)
+    parser.add_argument('--data', type=Path, default=CLOUD_DATA, help='训练、验证、测试及 manifest.json 所在目录')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--epochs', type=int, default=2)
     parser.add_argument('--batch', type=int, default=4)

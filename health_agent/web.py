@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager, closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,15 +26,16 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .domain import Metric
+from .domain import INTENT_LABELS, BusinessIntent, Metric
 from .ds_sandbox import PythonSandbox
 from .evidence import EvidenceResearch
 from .evidence_sources import EvidenceSources, SourceUnavailable
 from .knowledge import KnowledgeBase
-from .model import DeepSeekWorkflow, Ollama, ToolModel, WorkflowModel
+from .mlx_intent import MlxIntent
+from .model import DeepSeekWorkflow, IntentModel, Ollama, ToolModel, WorkflowModel
 from .orchestrator import Orchestrator, RunProgress
 from .presentation import turn_details
-from .qibu import ActionConflict, QibuAgent, QibuTools, Reply, lunch_budget_declaration
+from .qibu import ActionConflict, QibuAgent, QibuTools
 from .qibu_memory import MemoryConflict, QibuMemory
 from .reranker import LocalReranker, Reranker
 from .skills import SkillRegistry
@@ -60,6 +61,7 @@ class WebConfig:
     evidence_kb: Path | None = None
     reranker: Reranker | None = None
     rag_trace_file: Path | None = None
+    intent_model: IntentModel | None = None
 
 
 class ChatRequest(BaseModel):
@@ -202,6 +204,7 @@ class DemoRuntime:
         model = self.config.model
         return Orchestrator(
             store, workflow_model=model, ds_model=model, tool_model=self.config.tool_model,
+            intent_model=self.config.intent_model,
             evidence=evidence or EvidenceResearch(self.sources, model, self.knowledge),
             coach_loop=True, skills=self.skills,
         )
@@ -247,11 +250,14 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     @app.get("/api/demo")
     def overview():
         demo = app.state.demo
+        examples = config.intent_model.examples if isinstance(config.intent_model, MlxIntent) else None
         return {
             "dataset": {"days": demo.days, "as_of": demo.as_of,
                         "synthetic": config.qibu_seed_db is None},
             "capabilities": {"joint_live": config.model is not None and PythonSandbox().available,
-                             "model": config.model is not None, "online_evidence": config.online_evidence},
+                             "model": config.model is not None, "online_evidence": config.online_evidence,
+                             "intent_model": config.intent_model is not None,
+                             "intent_examples": len(examples.rows) if examples else 0},
             "replay": demo.replay,
         }
 
@@ -326,6 +332,8 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
         with runtime.session_store(session_id, qibu=True) as store:
             tools = QibuTools(store)
             return {"as_of": runtime.as_of, "today": day, "model_configured": config.model is not None,
+                    "intent_model_configured": config.intent_model is not None,
+                    "intent_labels": INTENT_LABELS,
                     "actions": tools.actions(day), "history": tools.history(day, runtime.memory.draft_status(owner)),
                     "memory": runtime.memory.get(owner)}
 
@@ -344,18 +352,14 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
                 result = tools.reply_state(previous, day, runtime.memory.draft_status(owner))
                 return {**result, "pending_draft_id": tools.current_draft_id(day)}
             remembered = runtime.memory.get(owner)
-            minutes = lunch_budget_declaration(body.message)
-            if minutes:
-                draft = runtime.memory.propose(owner, body.session_id, minutes)
-                reply = Reply(f"记住工作日午休最多 {minutes} 分钟？",
-                              ("确认后，之后的会话可以用这个限制安排午休或午间行动。",),
-                              intent="memory", memory_draft=draft)
-            else:
-                evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
-                agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills, config.model,
-                                  (remembered or {}).get("minutes"))
-                reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
-            result = asdict(reply)
+            evidence = runtime.research(channel="qibu", request_id=turn_id or str(uuid4()))
+            agent = QibuAgent(tools, runtime.core(store, evidence), evidence, runtime.skills,
+                              (remembered or {}).get("minutes"))
+            reply = agent.run(body.message, str(body.session_id), runtime.as_of, day)
+            if reply.decision.intent is BusinessIntent.MEMORY:
+                draft = runtime.memory.propose(owner, body.session_id, reply.decision.minutes)
+                reply = replace(reply, memory_draft=draft)
+            result = jsonable_encoder(reply)
             tools.record(body.message, result, turn_id)
             runtime.memory.touch(owner, body.session_id, body.message)
             return {**result, "pending_draft_id": tools.current_draft_id(day)}
@@ -403,6 +407,30 @@ def create_app(config: WebConfig = WebConfig()) -> FastAPI:
     return app
 
 
+def _web_intent(options, parser) -> IntentModel | None:
+    if options.no_intent_model:
+        if options.intent_adapter or options.intent_closed_choice or options.intent_examples:
+            parser.error("--no-intent-model 不能与意图模型参数同时使用。")
+        return None
+    base, adapter = options.intent_base, options.intent_adapter
+    examples = options.intent_examples
+    if base is None:
+        if adapter or options.intent_closed_choice or examples:
+            parser.error("手动指定意图模型参数时需要 --intent-base。")
+        base = _PROJECT / ".venv/models/Qwen3-4B-Instruct-2507-4bit"
+        adapter = _PROJECT / "experiments/intent_experiment/artifacts_cloud_4b/adapter"
+        if not ((base / "model.safetensors").is_file() and (adapter / "adapter_model.safetensors").is_file()):
+            return None
+        local_examples = _PROJECT / "experiments/intent_experiment/phia_zh/extra.jsonl"
+        examples = local_examples if local_examples.is_file() else None
+    if not base.is_dir() or (adapter and not (adapter / "adapter_config.json").is_file()):
+        parser.error("请检查本机意图模型和适配器目录。")
+    try:
+        return MlxIntent(base, adapter, closed_choice=options.intent_closed_choice, examples=examples)
+    except ImportError as exc:
+        parser.error(f"请安装意图模型依赖 .[intent]，或使用 --no-intent-model。{exc}")
+
+
 def main() -> None:
     import uvicorn
 
@@ -412,6 +440,12 @@ def main() -> None:
     model_options = parser.add_mutually_exclusive_group()
     model_options.add_argument("--model", help="Ollama 模型名")
     model_options.add_argument("--deepseek-env", type=Path, help="本地 DeepSeek 配置文件")
+    intent_options = parser.add_mutually_exclusive_group()
+    intent_options.add_argument("--intent-base", type=Path, help="本机 MLX 意图识别基座目录")
+    intent_options.add_argument("--no-intent-model", action="store_true", help="禁用本机五类意图模型")
+    parser.add_argument("--intent-adapter", type=Path, help="MLX 或实验导出的 PEFT Q/V LoRA 目录")
+    parser.add_argument("--intent-examples", type=Path, help="本地五类中文意图例句 JSONL")
+    parser.add_argument("--intent-closed-choice", action="store_true", help="直接对五个标签评分，PEFT 自动开启")
     parser.add_argument("--online-evidence", action="store_true", help="允许检索外部公开证据")
     parser.add_argument("--evidence-kb", type=Path, help="载入 kb-import 建好的本地证据索引")
     parser.add_argument("--reranker", help="已下载的本地 Transformers 精排模型或目录")
@@ -428,6 +462,7 @@ def main() -> None:
         model = DeepSeekWorkflow(options.deepseek_env)
     skills = SkillRegistry(options.skill_root, {"DE": options.de_version})
     config = WebConfig(model=model, tool_model=model, online_evidence=options.online_evidence, skills=skills,
+                       intent_model=_web_intent(options, parser),
                        qibu_dir=options.qibu_data_dir, qibu_home=options.qibu_home,
                        qibu_seed_db=options.qibu_seed_db,
                        evidence_kb=options.evidence_kb,

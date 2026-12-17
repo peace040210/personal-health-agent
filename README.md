@@ -19,6 +19,12 @@ python -m health_agent.web --qibu-home --qibu-data-dir .qibu-data
 
 打开 [栖步用户端](http://127.0.0.1:8765/qibu/#chat)，依次问「昨晚睡了多久」「那深睡呢」，也可以问「昨晚静息心率」「昨晚 HRV」「昨晚活动分钟」或「昨晚睡眠分期」。查询以样例日期 2024-12-15 为基准，追问会沿用上一轮的日期。回答会显示来源、设备、时区和最后同步时间。也可以说「今天午休十分钟」，确认后在「我的计划」查看。刷新可恢复同一浏览器的会话。CSV 新增列、Apple Health 导出导入、缺失与睡眠归属日的口径见[开发指南](docs/guide.md)。
 
+用户端、开发工作台和命令行共用[十类业务意图](experiments/intent_experiment/README.md#业务意图)。先问「过去七天我的静息心率是多少」，再问「那最高的是哪一天」，可以看到助手沿用指标和时间范围，改为计算最高值及对应日期。用户端设置目标时需要再回复「确认设置」才会保存。
+
+[十类中文路由评测](experiments/intent_experiment/README.md#十类中文路由评测)按来源区分公开原题、中文翻译与项目补充题，并分别核对意图、指标、统计操作及日期。
+
+在 Apple Silicon 上，Web 启动命令可自动加载本机的 Qwen3-4B 意图模型和 LoRA。先说「上周的步数」，再问「那合计呢」，可以检查模型如何利用前文。打开 [运行状态](http://127.0.0.1:8765/api/demo) 查看 `capabilities.intent_model`。没有本地权重时仍可运行规则版。模型路径、PHIA 中文例句许可、关闭方法和评测见[意图识别实验](experiments/intent_experiment/README.md#网页接入)。
+
 开发工作台展示 Agent 分派、工具调用和评测轨迹。安装 Node.js 22 后执行 `npm --prefix web ci` 和 `npm --prefix web run build`，然后去掉 `--qibu-home` 重启服务并打开 [开发工作台](http://127.0.0.1:8765/)。工作台默认提供联合分析和 Skill 评测回放。
 
 配置语言模型时，使用 `--model` 连接本机 Ollama，或复制 [.env.example](.env.example) 并用 `--deepseek-env .env` 连接并行智算云。此时用户问题和相关对话状态会发往所选模型端点。在线取证通过 `--online-evidence` 开启，外部来源使用当前进程的环境变量。生成代码的实时沙箱执行依赖 macOS 的 `sandbox-exec`。
@@ -47,6 +53,7 @@ flowchart LR
 
 | 实验 | 结果 | 复现资料 |
 | --- | --- | --- |
+| 十类中文意图路由 | 固定现有 LoRA，在 1,031 条中文开发题上重构前后同题回放，意图准确率由 63.72% 提升至 95.05%，分类器调用由 368 次降至 10 次 | [三组对照、题源与局限](experiments/intent_experiment/README.md#十类中文路由评测) |
 | Qwen3-4B-Instruct-2507 BF16 LoRA | 新场景合成分类由 125/140 提升至 135/140，有效任务派发全对由 22/24 提升至 23/24 | [训练与逐例评测](experiments/intent_experiment/README.md) |
 | DE Skill 离线优化 | 同一固定检索回放下，合成留出集由 10/15 提升至 15/15 | [评测代码与复现方法](docs/guide.md#de-skill-离线自进化) |
 | 用户端浏览器验收 | 6 个场景覆盖追问、改口、确认、会话恢复、缺数据和故障重试 | [验收脚本](scripts/qibu_acceptance.mjs) · [运行步骤](docs/qibu-pilot.md) |

@@ -22,11 +22,42 @@ class Metric(StrEnum):
 
 
 class Intent(StrEnum):
+    """Executable tasks supported by the existing agent workflow."""
+
     ANALYZE = "analyze"
     EXPLAIN = "explain"
     PLAN = "plan"
     REVIEW = "review_goal"
     SET_GOAL = "set_goal"
+
+
+class BusinessIntent(StrEnum):
+    """The public vocabulary for a user request, independent of the backend."""
+
+    QUERY = "query"
+    ANALYZE = "analyze"
+    COMPARE = "compare"
+    EXPLAIN = "explain"
+    KNOWLEDGE = "knowledge"
+    PLAN = "plan"
+    REVIEW = "review_goal"
+    MANAGE = "manage_goal"
+    MEMORY = "memory"
+    UNKNOWN = "unknown"
+
+
+INTENT_LABELS = {
+    BusinessIntent.QUERY: "查询记录",
+    BusinessIntent.ANALYZE: "统计分析",
+    BusinessIntent.COMPARE: "对比分析",
+    BusinessIntent.EXPLAIN: "解读数据",
+    BusinessIntent.KNOWLEDGE: "健康知识",
+    BusinessIntent.PLAN: "制定计划",
+    BusinessIntent.REVIEW: "复盘目标",
+    BusinessIntent.MANAGE: "管理目标与行动",
+    BusinessIntent.MEMORY: "记忆偏好",
+    BusinessIntent.UNKNOWN: "需要澄清",
+}
 
 
 class Journey(StrEnum):
@@ -58,6 +89,27 @@ class Window:
 
 
 @dataclass(frozen=True)
+class Decision:
+    intent: BusinessIntent
+    metrics: tuple[str, ...] = ()
+    operation: str = ""
+    status: Status = Status.ACTIVE
+    windows: tuple[Window, ...] = ()
+    source: str = "rules"
+    area: str | None = None
+    action: str | None = None
+    minutes: int | None = None
+    target: float | None = None
+    threshold: str | None = None
+    comparison: str | None = None
+    focus_first: bool = False
+
+    @property
+    def metric(self) -> str | None:
+        return self.metrics[0] if len(self.metrics) == 1 else None
+
+
+@dataclass(frozen=True)
 class Task:
     intent: Intent
     status: Status
@@ -80,6 +132,8 @@ class Route:
     clarification: str | None = None
     pending_message: str | None = None
     unsupported_journeys: tuple[Journey, ...] = ()
+    model_choices: tuple[str, ...] = ()
+    decision: Decision | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +159,7 @@ class Context:
     recent: tuple[tuple[str, str], ...]
     goals: dict[Metric, float]
     coaching: tuple[CoachMemory, ...] = ()
+    last_query: dict | None = None
 
 
 @dataclass(frozen=True)

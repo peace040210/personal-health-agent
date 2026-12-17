@@ -197,6 +197,8 @@ function assistantBubble(result) {
   }
   return '<div class="bubble assistant"><strong>' + escape(result.title) + '</strong>' +
     result.lines.map(line => '<p style="white-space:pre-wrap">' + escape(line) + '</p>').join('') +
+    (result.understanding === 'intent_model' ? '<p class="fine-print">本机意图识别 · ' +
+      escape(agentState?.intent_labels?.[result.decision?.intent ?? result.intent] ?? '需要澄清') + '</p>' : '') +
     (result.understanding === 'fallback' ? '<p class="fine-print">语言模型未返回可用结果，本次使用基础规则。</p>' : '') +
     link + sources + action + addToday + confirm + memory + '</div>'
 }
@@ -244,8 +246,13 @@ async function loadConversation(next, fresh = false) {
     $('memory-status').textContent = ''
     if (activePage() === 'plan') renderAgentActions()
     $('chat-status').textContent = ''
-    $('chat-mode').textContent = state.model_configured ? 'Agent 在线 · 已配置语言模型' : 'Agent 在线 · 本地规则'
-    if (state.model_configured) $('chat-runtime-note').textContent = '提问由已配置的语言模型理解，会话与确认后的行动由后端保存。'
+    const modes = []
+    if (state.intent_model_configured) modes.push('本机意图识别')
+    if (state.model_configured) modes.push('已配置语言模型')
+    $('chat-mode').textContent = 'Agent 在线 · ' + (modes.join(' · ') || '本地规则')
+    const note = state.intent_model_configured ? '睡眠和步数追问可由本机模型识别。' : ''
+    $('chat-runtime-note').textContent = note +
+      (state.model_configured ? '已配置的语言模型可参与处理提问。' : '') + '会话与确认后的行动由后端保存。'
     await refreshConversationList().catch(() => {})
   } catch (error) {
     agent.select(previous)

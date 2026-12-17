@@ -4,11 +4,12 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
 from .agents import Analysis, DomainExpertAgent, HealthCoachAgent, Interpretation
-from .coaching import CoachingLoop, coaching_route
+from .coaching import CoachingLoop
 from .collaboration import AgentRole, Assignment, Collaboration, Workflow, WorkflowPlanner
-from .domain import CoachMemory, Intent, Metric, Route, Task, TraceEvent, Window
+from .domain import BusinessIntent as Kind, CoachMemory, Intent, Metric, Route, Status, Task, TraceEvent, Window
 from .ds_analysis import SandboxAnalysis, VerifiedComparison, comparison_arguments
 from .evidence import EvidenceReport, EvidenceResearch, EvidenceScope, asks_public_evidence
+from .measurements import MeasurementReader
 from .model import IntentModel, Ollama, ToolCall, ToolModel, WorkflowModel
 from .reflection import GlobalReflector, ReflectionQuestion, ReflectionRun
 from .router import Router
@@ -74,7 +75,8 @@ class Orchestrator:
                  coach_model: WorkflowModel | None = None, skills: SkillRegistry | None = None):
         self.store = store
         self.router = Router(intent_model if intent_model is not None else model, evidence=evidence is not None,
-                             coaching=coach_loop, local_knowledge=evidence is not None and evidence.knowledge is not None)
+                             coaching=coach_loop, local_knowledge=evidence is not None and evidence.knowledge is not None,
+                             provider=workflow_model if evidence is not None else None)
         self.workflow = WorkflowPlanner(workflow_model if workflow_model is not None else model, evidence=evidence is not None)
         self.tools = HealthTools(store, ds_model=ds_model)
         self.tool_model = tool_model
@@ -86,15 +88,20 @@ class Orchestrator:
         self.skills = skills
 
     def run(self, message: str, session: str, today: date, *,
+            prepared_route: Route | None = None,
             on_progress: Callable[[RunProgress], None] | None = None) -> Turn:
         if not message.strip():
             raise ValueError("请输入一个问题。")
         context = self.store.context(session)
-        route = self.router.plan(message.strip(), context, today)
-        if self.coaching is not None:
-            route = coaching_route(route, message, context)
+        route = prepared_route or self.router.plan(message.strip(), context, today)
+        decision = route.decision
+        local_read = decision and decision.status is Status.ACTIVE and (
+            decision.intent in {Kind.QUERY, Kind.ANALYZE} or decision.comparison) and (
+            not route.tasks or (len(route.tasks) == 1 and decision.operation in
+                                {"max", "min", "argmax", "argmin", "median", "stddev", "count_if", "streak_up", "streak_down"}))
         skills = self.skills.start() if self.skills else None
-        workflow = self.workflow.plan(message, context, route, skills=self.skills.metadata if self.skills else ())
+        workflow = (Workflow(AgentRole.DATA_SCIENCE, (), ()) if local_read else
+                    self.workflow.plan(message, context, route, skills=self.skills.metadata if self.skills else ()))
         if on_progress:
             on_progress(RunProgress("planned", workflow.main_agent))
         goals = dict(context.goals)
@@ -199,6 +206,19 @@ class Orchestrator:
             record(TraceEvent(AgentRole.HEALTH_COACH, actual.action, metric.value,
                               tuple(dict.fromkeys(supporting)), actual.used_model))
 
+        last_query = None
+        if local_read:
+            result, state = MeasurementReader(self.store).read(decision, message)
+            last_query = state.get("last_query")
+            paragraphs.extend((result.title, *result.lines))
+            if result.agents:
+                activate(AgentRole.DATA_SCIENCE)
+                record(TraceEvent(AgentRole.DATA_SCIENCE, decision.operation, decision.metric))
+        elif decision and decision.intent in {Kind.QUERY, Kind.ANALYZE} and decision.metric and decision.windows:
+            window = decision.windows[0]
+            last_query = {"metric": decision.metric, "start": window.start.isoformat(), "end": window.end.isoformat()}
+        elif decision and decision.intent in {Kind.EXPLAIN, Kind.UNKNOWN} and decision.operation != "close":
+            last_query = context.last_query
         for work in workflow.items:
             task, collaboration = work.task, work.collaboration
             metric = collaboration.metric
@@ -297,12 +317,21 @@ class Orchestrator:
 
         if route.clarification:
             paragraphs.append(route.clarification)
+        if not paragraphs and decision:
+            if decision.intent in {Kind.MEMORY, Kind.MANAGE}:
+                paragraphs.append("请在栖步用户端提出并确认行动或记忆。")
+            elif decision.operation == "close":
+                paragraphs.append("好的，先聊到这里。")
+            else:
+                paragraphs.append("请再具体说明你想了解的问题。")
         reply = "\n\n".join(paragraphs)
         remembered_metric = next(iter(last_metrics)) if len(last_metrics) == 1 else None
         if not last_metrics:
             remembered_metric = context.last_metric
+        if local_read or decision and decision.operation == "close":
+            remembered_metric = Metric(decision.metric) if decision.metric in (Metric.SLEEP, Metric.STEPS) else None
         self.store.finish_turn(session, message, reply, remembered_metric, route.pending_message, updates,
-                               coaching=coaching_updates)
+                               coaching=coaching_updates, last_query=last_query)
         return Turn(reply, route, tuple(trace), workflow, reflection, tuple(sandbox_analyses),
                     tuple(tool_calls), tuple(evidence_runs), tuple(coaching_turns), tuple(global_reflections),
                     tuple(skills.events) if skills else ())
